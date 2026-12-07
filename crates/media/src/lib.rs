@@ -15,6 +15,8 @@ pub mod candidate;
 /// One decoded or captured video frame: I420, tightly packed.
 pub use camera::Frame as VideoFrame;
 pub mod fake;
+#[cfg_attr(not(feature = "libwebrtc"), allow(dead_code))]
+mod limit;
 #[cfg(feature = "libwebrtc")]
 pub mod lk;
 #[cfg(feature = "libwebrtc")]
@@ -330,6 +332,18 @@ pub struct VideoConstraints {
     pub frame_rate: Option<f64>,
 }
 
+/// What `RTCRtpSender.setParameters` changes in a sender's (single) encoding. A field left `None`
+/// keeps its current value: Teams sends one field per call (`maxBitrate`, then
+/// `scaleResolutionDownBy`), so each call is merged into what is there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SenderEncoding {
+    pub active: Option<bool>,
+    /// Bits per second.
+    pub max_bitrate: Option<u64>,
+    pub max_framerate: Option<f64>,
+    pub scale_resolution_down_by: Option<f64>,
+}
+
 /// Receives video frames on an engine thread. It must return quickly: it runs between frames.
 pub type VideoSink = Arc<dyn Fn(&VideoFrame) + Send + Sync>;
 
@@ -343,6 +357,10 @@ pub trait Track: Send + Sync {
     /// Delivers the frames of a video track (the picture a remote peer sends, or the camera, for a
     /// self view) to `sink`, until it is replaced or `None` is set. Audio tracks ignore it.
     fn set_video_sink(&self, sink: Option<VideoSink>);
+    /// `applyConstraints`: from now on the track carries at most `width` x `height` (the picture
+    /// is scaled down to fit, keeping its shape) and at most `frame_rate` frames a second. A
+    /// `None` field lifts that limit. Only a camera track changes; others ignore it.
+    fn apply_constraints(&self, _constraints: VideoConstraints) {}
     /// For the engine to recover its own type when a track is handed back to it.
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -359,6 +377,10 @@ pub trait Transceiver: Send + Sync {
     /// `replaceTrack` on the sender; `None` clears it. The id of the track now sent, if any.
     fn set_sender_track(&self, track: Option<Arc<dyn Track>>) -> Result<(), EngineError>;
     fn sender_track_id(&self) -> Option<String>;
+    /// `setParameters` on the sender: merges `encoding` into its first encoding.
+    fn set_sender_encoding(&self, encoding: SenderEncoding) -> Result<(), EngineError>;
+    /// For tests to reach the engine's own type.
+    fn as_any(&self) -> &dyn std::any::Any;
     /// `setCodecPreferences`: the codecs this transceiver may negotiate, best first. They must come
     /// from the engine's own capabilities.
     fn set_codec_preferences(&self, codecs: Vec<CodecCapability>) -> Result<(), EngineError>;

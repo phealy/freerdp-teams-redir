@@ -241,6 +241,7 @@ impl MediaEngine for LkEngine {
             path: cam.path.clone(),
             want,
             preview: Arc::new(Mutex::new(None)),
+            limit: Arc::default(),
             source,
             state: Mutex::new(FeedState {
                 capture: None,
@@ -723,6 +724,8 @@ struct CameraFeed {
     want: camera::Constraints,
     /// Where the frames also go for a self view.
     preview: Arc<Mutex<Option<VideoSink>>>,
+    /// What `applyConstraints` allows through to the encoder. The self view is not limited.
+    limit: Arc<Mutex<crate::limit::FrameLimit>>,
     source: NativeVideoSource,
     state: Mutex<FeedState>,
 }
@@ -742,11 +745,19 @@ impl CameraFeed {
         }
         let source = self.source.clone();
         let preview = self.preview.clone();
+        let limit = self.limit.clone();
         st.capture = Some(CameraLease::acquire(
             &self.path,
             self.want,
             Box::new(move |frame| {
-                push_frame(&source, frame);
+                let size =
+                    limit
+                        .lock()
+                        .unwrap()
+                        .admit(std::time::Instant::now(), frame.width, frame.height);
+                if let Some(size) = size {
+                    push_frame(&source, frame, size);
+                }
                 let sink = preview.lock().unwrap().clone();
                 if let Some(sink) = sink {
                     sink(frame);
@@ -782,6 +793,8 @@ trait LocalFeed: Send + Sync {
     fn preview(&self) -> &Arc<Mutex<Option<VideoSink>>>;
     fn set_enabled(&self, enabled: bool);
     fn stop(&self);
+    /// `applyConstraints`; see `Track::apply_constraints`.
+    fn apply_constraints(&self, _constraints: VideoConstraints) {}
 }
 
 impl LocalFeed for CameraFeed {
@@ -796,6 +809,9 @@ impl LocalFeed for CameraFeed {
     }
     fn stop(&self) {
         CameraFeed::stop(self)
+    }
+    fn apply_constraints(&self, constraints: VideoConstraints) {
+        self.limit.lock().unwrap().set(constraints);
     }
 }
 
@@ -814,8 +830,8 @@ impl LocalFeed for crate::screen::ScreenFeed {
     }
 }
 
-/// Hands a camera frame to libwebrtc.
-fn push_frame(source: &NativeVideoSource, f: &camera::Frame) {
+/// Hands a camera frame to libwebrtc, scaled to `size` (width, height).
+fn push_frame(source: &NativeVideoSource, f: &camera::Frame, size: (u32, u32)) {
     let (w, h) = (f.width, f.height);
     let mut buf = I420Buffer::with_strides(w, h, w, w.div_ceil(2), w.div_ceil(2));
     let (y, u, v) = buf.data_mut();
@@ -823,6 +839,9 @@ fn push_frame(source: &NativeVideoSource, f: &camera::Frame) {
         y.copy_from_slice(&f.y);
         u.copy_from_slice(&f.u);
         v.copy_from_slice(&f.v);
+        if size != (w, h) {
+            buf = buf.scale(size.0 as i32, size.1 as i32);
+        }
         source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buf));
     }
 }
@@ -881,6 +900,12 @@ impl Track for LkTrack {
         }));
     }
 
+    fn apply_constraints(&self, constraints: VideoConstraints) {
+        if let Some(feed) = &self.feed {
+            feed.apply_constraints(constraints);
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -926,6 +951,35 @@ impl Transceiver for LkTransceiver {
 
     fn sender_track_id(&self) -> Option<String> {
         self.t.sender().track().map(|t| t.id())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn set_sender_encoding(&self, e: SenderEncoding) -> Result<(), EngineError> {
+        let sender = self.t.sender();
+        let mut p = sender.parameters();
+        let Some(enc) = p.encodings.first_mut() else {
+            return Err(EngineError::new(
+                ErrorKind::InvalidState,
+                "the sender has no encoding",
+            ));
+        };
+        if let Some(active) = e.active {
+            enc.active = active;
+        }
+        if e.max_bitrate.is_some() {
+            enc.max_bitrate = e.max_bitrate;
+        }
+        if e.max_framerate.is_some() {
+            enc.max_framerate = e.max_framerate;
+        }
+        if let Some(by) = e.scale_resolution_down_by {
+            // libwebrtc refuses less than 1.
+            enc.scale_resolution_down_by = Some(by.max(1.0));
+        }
+        sender.set_parameters(p).map_err(error)
     }
 
     fn set_codec_preferences(&self, codecs: Vec<CodecCapability>) -> Result<(), EngineError> {
@@ -1463,6 +1517,77 @@ mod tests {
 
     /// `createOffer` must keep the directions the caller set. (libwebrtc strips the receive bit
     /// when told not to offer to receive, which the bindings did by default: see vendor/README.md.)
+    #[test]
+    fn a_limited_camera_frame_reaches_the_track_at_the_smaller_size() {
+        let engine = LkEngine::new();
+        let inner = engine.inner().unwrap();
+        let _runtime = inner.handle.enter();
+        let source = NativeVideoSource::new(
+            VideoResolution {
+                width: 1280,
+                height: 720,
+            },
+            false,
+        );
+        let track = inner.factory.create_video_track("t", source.clone());
+        let mut stream = NativeVideoStream::new(track);
+        let frame = camera::Frame {
+            width: 1280,
+            height: 720,
+            y: vec![81; 1280 * 720],
+            u: vec![90; 640 * 360],
+            v: vec![240; 640 * 360],
+        };
+        let size = fit_size(&frame, 416, 234);
+        let got = inner.handle.block_on(async {
+            // The first frames can be dropped while the sink attaches.
+            for _ in 0..50 {
+                push_frame(&source, &frame, size);
+                if let Ok(Some(f)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await
+                {
+                    return Some(f);
+                }
+            }
+            None
+        });
+        let got = got.expect("no frame came through");
+        // libwebrtc's source adapter rounds the sides to a multiple of 8.
+        let (w, h) = (got.buffer.width(), got.buffer.height());
+        assert!(w.abs_diff(416) <= 8 && h.abs_diff(234) <= 8, "{w}x{h}");
+    }
+
+    fn fit_size(f: &camera::Frame, w: u32, h: u32) -> (u32, u32) {
+        crate::limit::fit_within(f.width, f.height, Some(w), Some(h))
+    }
+
+    #[test]
+    fn sender_limits_merge_and_reach_libwebrtc() {
+        let engine = LkEngine::new();
+        let (sink, _) = fake::collecting_sink();
+        let pc = engine
+            .create_peer_connection(PcConfig::default(), sink)
+            .unwrap();
+        let t = pc.add_transceiver(Kind::Video, Direction::SendRecv).unwrap();
+        t.set_sender_encoding(SenderEncoding {
+            active: Some(true),
+            max_bitrate: Some(306_000),
+            ..Default::default()
+        })
+        .unwrap();
+        t.set_sender_encoding(SenderEncoding {
+            scale_resolution_down_by: Some(1.1),
+            ..Default::default()
+        })
+        .unwrap();
+        let lk = t.as_any().downcast_ref::<LkTransceiver>().unwrap();
+        let p = lk.t.sender().parameters();
+        let e = &p.encodings[0];
+        assert!(e.active);
+        assert_eq!(e.max_bitrate, Some(306_000));
+        assert_eq!(e.scale_resolution_down_by, Some(1.1));
+    }
+
     #[test]
     fn offers_keep_the_transceiver_directions() {
         let engine = LkEngine::new();

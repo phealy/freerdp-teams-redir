@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use media::{AudioDevice, Direction, Kind, Track, VideoConstraints};
+use media::{AudioDevice, Direction, Kind, SenderEncoding, Track, VideoConstraints};
 use proto::envelope::{self, RpcRequest};
 use proto::hresult;
 use serde_json::Value;
@@ -75,6 +75,7 @@ impl PeerConnections {
             (TRANSCEIVER, "setDirection") => self.set_direction(req),
             (TRANSCEIVER, "setCodecPreferences") => self.set_codec_preferences(req),
             (SENDER, "replaceTrack") => self.replace_track(req),
+            (SENDER, "setParameters") => self.set_parameters(req),
             (DATA_CHANNEL, "close") => self.close_channel(req),
             (DATA_CHANNEL, "send") => self.send_on_channel(req),
             _ => return None,
@@ -301,14 +302,27 @@ impl PeerConnections {
     }
 
     /// Teams stops a track more than once; the second call is not an error.
-    /// Teams sends `applyConstraints` to each screen track right after making it, with the same
-    /// size and rate it asked for in `createMediaStream` (`rpcArgs` is an object here). The
-    /// capture already follows those, so the call is acknowledged.
+    /// `rpcArgs` is an object here (`{"width":416,"height":234,"frameRate":15}`). Teams sends it
+    /// to each screen track right after making it, with what it asked for in `createMediaStream`,
+    /// and in a meeting to the camera track it sends, whenever the server wants a different size:
+    /// mostly far below what the camera gives. A camera that ignored it sent 720p at 30 fps into a
+    /// 300 kbit/s budget, and the others saw it frozen (2026-12-07).
     fn apply_constraints(&mut self, req: &RpcRequest) -> Outcome {
-        if let Err(o) = self.local_track(req) {
-            return o;
-        }
-        ok(req, format!("constraints {} (already applied)", req.args))
+        let (id, track) = match self.local_track(req) {
+            Ok(t) => t,
+            Err(o) => return o,
+        };
+        let args = match &req.args {
+            Value::Array(a) => a.first().cloned().unwrap_or(Value::Null),
+            other => other.clone(),
+        };
+        let c = VideoConstraints {
+            width: constraint_number(&args["width"]).map(|n| n.round() as u32),
+            height: constraint_number(&args["height"]).map(|n| n.round() as u32),
+            frame_rate: constraint_number(&args["frameRate"]),
+        };
+        track.apply_constraints(c);
+        ok(req, format!("MediaStreamTrack {id} constraints {args}"))
     }
 
     fn track_stop(&mut self, req: &RpcRequest) -> Outcome {
@@ -748,6 +762,37 @@ impl PeerConnections {
         }
     }
 
+    /// `[{"parameters":{"encodings":[{"active":true,"maxBitrate":306000}]}}]`: Teams caps the
+    /// camera's bit rate and scale this way, one field per call, next to `applyConstraints`.
+    fn set_parameters(&mut self, req: &RpcRequest) -> Outcome {
+        let Some(id) = object_id(req) else {
+            return failure(req, hresult::ERROR_NOT_FOUND, "rpcObjectId field not found");
+        };
+        let Some(at) = self.sender_ids.get(&id).copied() else {
+            return failure(req, hresult::ERROR_NOT_FOUND, "Sender not found");
+        };
+        let first = req
+            .args_array()
+            .first()
+            .map(|a| &a["parameters"]["encodings"][0]);
+        let Some(e) = first.filter(|e| e.is_object()) else {
+            return failure(req, hresult::E_INVALIDARG, "no encodings in setParameters");
+        };
+        let encoding = SenderEncoding {
+            active: e["active"].as_bool(),
+            max_bitrate: e["maxBitrate"].as_f64().map(|n| n.max(0.0) as u64),
+            max_framerate: e["maxFramerate"].as_f64(),
+            scale_resolution_down_by: e["scaleResolutionDownBy"].as_f64(),
+        };
+        let Some(handle) = self.handle_for(at, false) else {
+            return failure(req, hresult::ERROR_NOT_FOUND, "Sender not found");
+        };
+        match handle.set_sender_encoding(encoding) {
+            Ok(()) => ok(req, format!("sender {id} encoding {e}")),
+            Err(err) => rtc_error(req, &err),
+        }
+    }
+
     fn send_on_channel(&mut self, req: &RpcRequest) -> Outcome {
         let Some(id) = object_id(req) else {
             return failure(req, hresult::ERROR_NOT_FOUND, "rpcObjectId field not found");
@@ -878,6 +923,13 @@ fn strings(v: &Value) -> Vec<&str> {
 }
 
 
+/// A constraint value: a number, or an object with `exact`, `max` or `ideal` (in that order of
+/// preference), as in `getUserMedia`.
+fn constraint_number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| ["exact", "max", "ideal"].iter().find_map(|k| v[*k].as_f64()))
+        .filter(|n| n.is_finite() && *n > 0.0)
+}
 
 #[cfg(test)]
 mod tests {
@@ -955,6 +1007,94 @@ mod tests {
         assert_eq!(r.0.local_streams[&1553].tracks[0].id(), "8eb0");
         let missing = call(&mut r, "MediaStreamTrack", 9, "applyConstraints", "{}");
         assert_ne!(missing["hr"], json!(0));
+    }
+
+    /// 2026-12-07, a meeting: Teams turned the camera down to what the server budgeted, and the
+    /// add-in ignored it, so the others saw a frozen picture. Both calls now reach the engine.
+    #[test]
+    fn a_meeting_turns_the_camera_down_and_the_sender_follows() {
+        let mut r = rig();
+        let stream = r#"[{"id":"c","constraints":{"video":{"mandatory":{"sourceId":"cam1","maxWidth":1280,"maxHeight":720,"maxFrameRate":30}}}}]"#;
+        assert_eq!(
+            call(&mut r, "MediaStream", 157, "createMediaStream", stream)["hr"],
+            json!(0)
+        );
+        call(
+            &mut r,
+            "MediaStreamTrack",
+            158,
+            "createMediaStreamTrack",
+            r#"[{"mediaStreamRpcObjectId":157,"id":"52b4","kind":"video"}]"#,
+        );
+        let applied = call(
+            &mut r,
+            "MediaStreamTrack",
+            158,
+            "applyConstraints",
+            r#"{"width":416,"height":234,"frameRate":15}"#,
+        );
+        assert_eq!(applied["hr"], json!(0), "{applied}");
+        assert_eq!(
+            fake(&r.0.local_tracks[&158].track).constraints(),
+            Some(VideoConstraints {
+                width: Some(416),
+                height: Some(234),
+                frame_rate: Some(15.0),
+            })
+        );
+        // The getUserMedia shapes work too.
+        call(
+            &mut r,
+            "MediaStreamTrack",
+            158,
+            "applyConstraints",
+            r#"{"width":{"ideal":640},"height":{"max":360},"frameRate":{"exact":30}}"#,
+        );
+        assert_eq!(
+            fake(&r.0.local_tracks[&158].track).constraints(),
+            Some(VideoConstraints {
+                width: Some(640),
+                height: Some(360),
+                frame_rate: Some(30.0),
+            })
+        );
+
+        let pc = proto::envelope::parse_request(
+            r#"{"rpcCallId":1,"rpcObjectType":"RTCPeerConnection","rpcObjectId":3,"rpcName":"createPeerConnection","rpcArgs":[{"sdpSemantics":"unified-plan"},{}]}"#,
+        )
+        .unwrap();
+        r.0.handle(1, &pc).expect("handled");
+        let add = proto::envelope::parse_request(
+            r#"{"rpcCallId":2,"rpcObjectType":"RTCPeerConnection","rpcObjectId":3,"rpcName":"addTransceiver","rpcArgs":[{"kind":"video","direction":"sendrecv","transceiverRpcObjectId":116,"senderRpcObjectId":117,"receiverRpcObjectId":118}]}"#,
+        )
+        .unwrap();
+        r.0.handle(1, &add).expect("handled");
+        for args in [
+            r#"[{"parameters":{"encodings":[{"active":true,"maxBitrate":306000}]}}]"#,
+            r#"[{"parameters":{"encodings":[{"active":true,"scaleResolutionDownBy":1.1}]}}]"#,
+        ] {
+            let set = call(&mut r, "RTCRtpSender", 117, "setParameters", args);
+            assert_eq!(set["hr"], json!(0), "{set}");
+        }
+        let h = r.0.pcs[&3].transceivers[0].handle.clone();
+        let fake_t = h
+            .as_any()
+            .downcast_ref::<media::fake::FakeTransceiver>()
+            .unwrap();
+        // The second call kept the first one's bit rate.
+        assert_eq!(
+            *fake_t.encoding.lock().unwrap(),
+            SenderEncoding {
+                active: Some(true),
+                max_bitrate: Some(306000),
+                max_framerate: None,
+                scale_resolution_down_by: Some(1.1),
+            }
+        );
+        let unknown = call(&mut r, "RTCRtpSender", 9, "setParameters", "[{}]");
+        assert_eq!(unknown["errorDetails"], json!("Sender not found"));
+        let empty = call(&mut r, "RTCRtpSender", 117, "setParameters", "[{}]");
+        assert_ne!(empty["hr"], json!(0));
     }
 
     #[test]

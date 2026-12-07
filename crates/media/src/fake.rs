@@ -65,6 +65,7 @@ impl MediaEngine for FakeEngine {
             kind: Kind::Audio,
             sink: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new((true, false))),
+            constraints: Arc::default(),
         }))
     }
 
@@ -81,6 +82,7 @@ impl MediaEngine for FakeEngine {
             kind: t.kind,
             sink: t.sink.clone(),
             state: t.state.clone(),
+            constraints: t.constraints.clone(),
         }))
     }
 
@@ -100,6 +102,7 @@ impl MediaEngine for FakeEngine {
             kind: Kind::Video,
             sink: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new((true, false))),
+            constraints: Arc::default(),
         }))
     }
 
@@ -112,6 +115,7 @@ impl MediaEngine for FakeEngine {
             kind: Kind::Video,
             sink: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new((true, false))),
+            constraints: Arc::default(),
         }))
     }
 
@@ -144,6 +148,8 @@ pub struct FakeTrack {
     sink: Arc<Mutex<Option<VideoSink>>>,
     /// `(enabled, stopped)`.
     state: Arc<Mutex<(bool, bool)>>,
+    /// What `apply_constraints` was last given.
+    constraints: Arc<Mutex<Option<VideoConstraints>>>,
 }
 
 impl FakeTrack {
@@ -162,7 +168,13 @@ impl FakeTrack {
             kind,
             sink: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new((true, false))),
+            constraints: Arc::default(),
         })
+    }
+
+    /// What `apply_constraints` was last given.
+    pub fn constraints(&self) -> Option<VideoConstraints> {
+        *self.constraints.lock().unwrap()
     }
 
     /// Whether a sink is attached.
@@ -200,6 +212,10 @@ impl Track for FakeTrack {
         *self.sink.lock().unwrap() = sink;
     }
 
+    fn apply_constraints(&self, constraints: VideoConstraints) {
+        *self.constraints.lock().unwrap() = Some(constraints);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -211,6 +227,8 @@ pub struct FakeTransceiver {
     pub codecs: Mutex<Vec<String>>,
     info: Mutex<TransceiverInfo>,
     sender_track: Mutex<Option<String>>,
+    /// What `set_sender_encoding` has merged so far.
+    pub encoding: Mutex<SenderEncoding>,
 }
 
 impl FakeTransceiver {
@@ -225,6 +243,7 @@ impl FakeTransceiver {
                 direction,
             }),
             sender_track: Mutex::new(None),
+            encoding: Mutex::new(SenderEncoding::default()),
         })
     }
 }
@@ -250,6 +269,19 @@ impl Transceiver for FakeTransceiver {
 
     fn sender_track_id(&self) -> Option<String> {
         self.sender_track.lock().unwrap().clone()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn set_sender_encoding(&self, e: SenderEncoding) -> Result<(), EngineError> {
+        let mut cur = self.encoding.lock().unwrap();
+        cur.active = e.active.or(cur.active);
+        cur.max_bitrate = e.max_bitrate.or(cur.max_bitrate);
+        cur.max_framerate = e.max_framerate.or(cur.max_framerate);
+        cur.scale_resolution_down_by = e.scale_resolution_down_by.or(cur.scale_resolution_down_by);
+        Ok(())
     }
 
     fn set_codec_preferences(&self, codecs: Vec<CodecCapability>) -> Result<(), EngineError> {
