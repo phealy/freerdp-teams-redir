@@ -13,10 +13,16 @@
 //! window whose element closed stays for `TEAMS_REDIR_VIDEO_KEEP_MS` (default 5000) so that the
 //! next element can take it over instead of a new window opening.
 //!
+//! `TEAMS_REDIR_VIDEO_LAYOUT=tiled` puts every camera picture side by side in one window instead,
+//! "Teams call video", laid out as a grid that fits the window. A shared screen still gets a window
+//! of its own. In that window, too, a picture's place stays for `TEAMS_REDIR_VIDEO_KEEP_MS` after
+//! its element closed, for the next element to take over, so the grid does not reshuffle each time
+//! Teams swaps elements.
+//!
 //! `TEAMS_REDIR_VIDEO_CHECK=1` makes it print the colours of three points of a window after every
 //! draw to stderr, for tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{self, Read};
 use std::ptr;
@@ -26,17 +32,45 @@ use std::time::{Duration, Instant};
 use sdl3_sys::everything::*;
 use videoipc::{Fit, MAGIC, Message, read_message};
 
-struct Window {
-    window: *mut SDL_Window,
-    renderer: *mut SDL_Renderer,
+/// One element's picture, as a texture of the renderer it is drawn with.
+struct Picture {
     texture: *mut SDL_Texture,
     texture_size: (u32, u32),
-    /// The picture as last drawn, to redraw after a resize.
+    /// The picture as last uploaded, to redraw after a resize.
     has_picture: bool,
     mirrored: bool,
     fit: Fit,
+}
+
+/// A window of its own for one element.
+struct Window {
+    window: *mut SDL_Window,
+    renderer: *mut SDL_Renderer,
+    picture: Picture,
     /// Hidden by the add-in (`visible: false`) or closed by the user.
     visible: bool,
+}
+
+/// A picture in the shared window of the tiled layout.
+struct Tile {
+    /// The element shown; `None` once it closed, while the place is kept for the next one.
+    id: Option<u32>,
+    /// When the element closed.
+    left: Option<Instant>,
+    picture: Picture,
+    /// Hidden by the add-in.
+    visible: bool,
+}
+
+/// The shared window of the tiled layout and its pictures, in the order they came.
+struct Grid {
+    window: *mut SDL_Window,
+    renderer: *mut SDL_Renderer,
+    tiles: Vec<Tile>,
+    /// Closed by the user: hidden until a picture is added or shown again.
+    closed: bool,
+    shown: bool,
+    dirty: bool,
 }
 
 /// What the add-in said about a window before its first frame, which is what opens it.
@@ -78,6 +112,11 @@ impl<T> Spares<T> {
 }
 
 struct App {
+    /// Every camera picture in one window, instead of one window each.
+    tiled: bool,
+    /// The elements that show a shared screen, which always get a window of their own.
+    screens: HashSet<u32>,
+    grid: Option<Grid>,
     windows: HashMap<u32, Window>,
     pending: HashMap<u32, Pending>,
     /// When the first frame of an element without a window arrived.
@@ -125,9 +164,123 @@ impl App {
         self.windows.get_mut(&id)
     }
 
+    /// Whether an element's picture goes into the shared window.
+    fn in_grid(&self, id: u32) -> bool {
+        self.tiled && !self.screens.contains(&id)
+    }
+
+    /// The tile of `id`, made on its first frame once that has kept coming for the open delay,
+    /// or at once when a closed element's place is free to take over.
+    fn tile(&mut self, id: u32) -> Option<&mut Tile> {
+        let has = |g: &Option<Grid>| {
+            g.as_ref()
+                .is_some_and(|g| g.tiles.iter().any(|t| t.id == Some(id)))
+        };
+        if !has(&self.grid) {
+            let free = self
+                .grid
+                .as_ref()
+                .and_then(|g| {
+                    g.tiles
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.id.is_none())
+                        .max_by_key(|(_, t)| t.left)
+                })
+                .map(|(i, _)| i);
+            if free.is_none() {
+                let since = *self.first_frame.entry(id).or_insert_with(Instant::now);
+                if since.elapsed() < self.open_delay {
+                    return None;
+                }
+            }
+            if self.grid.is_none() {
+                self.grid = Some(Grid::open()?);
+                if self.check {
+                    eprintln!("grid opened");
+                }
+            }
+            self.first_frame.remove(&id);
+            let said = self.pending.remove(&id).unwrap_or_default();
+            let grid = self.grid.as_mut()?;
+            let tile = Tile {
+                id: Some(id),
+                left: None,
+                picture: Picture::new(said.mirrored, said.fit),
+                visible: said.visible != Some(false),
+            };
+            let how = match free {
+                Some(i) => {
+                    std::mem::replace(&mut grid.tiles[i], tile).picture.destroy();
+                    "reused"
+                }
+                None => {
+                    grid.tiles.push(tile);
+                    "added"
+                }
+            };
+            if self.check {
+                eprintln!("tile {id} {how}");
+            }
+            grid.closed = false;
+            grid.dirty = true;
+        }
+        self.grid
+            .as_mut()?
+            .tiles
+            .iter_mut()
+            .find(|t| t.id == Some(id))
+    }
+
+    /// The live tile of `id`, if it has one.
+    fn tile_of(&mut self, id: u32) -> Option<&mut Tile> {
+        self.grid
+            .as_mut()?
+            .tiles
+            .iter_mut()
+            .find(|t| t.id == Some(id))
+    }
+
+    fn mark_grid(&mut self) {
+        if let Some(g) = self.grid.as_mut() {
+            g.dirty = true;
+        }
+    }
+
+    /// Takes an element's picture out of the shared window or its own window, for good: used
+    /// when it turns out to belong in the other one.
+    fn uproot(&mut self, id: u32) {
+        if let Some(w) = self.windows.remove(&id) {
+            w.destroy();
+        }
+        if let Some(g) = self.grid.as_mut()
+            && let Some(i) = g.tiles.iter().position(|t| t.id == Some(id))
+        {
+            g.tiles.remove(i).picture.destroy();
+            g.dirty = true;
+        }
+    }
+
     fn handle(&mut self, m: Message) {
         let check = self.check;
         match m {
+            Message::Frame {
+                window,
+                width,
+                height,
+                planes,
+            } if self.in_grid(window) => {
+                let Some(renderer) = (match self.tile(window) {
+                    Some(_) => self.grid.as_ref().map(|g| g.renderer),
+                    None => None,
+                }) else {
+                    return;
+                };
+                if let Some(t) = self.tile_of(window) {
+                    t.picture.upload(renderer, width, height, &planes);
+                }
+                self.mark_grid();
+            }
             Message::Frame {
                 window,
                 width,
@@ -137,38 +290,88 @@ impl App {
                 let Some(w) = self.window(window, Some((width, height))) else {
                     return;
                 };
-                w.upload(width, height, &planes);
+                w.picture.upload(w.renderer, width, height, &planes);
                 w.draw(check, window);
             }
             Message::Close { window } => {
                 self.pending.remove(&window);
                 self.first_frame.remove(&window);
+                self.screens.remove(&window);
+                let keep = !self.keep.is_zero();
+                if let Some(g) = self.grid.as_mut()
+                    && let Some(i) = g.tiles.iter().position(|t| t.id == Some(window))
+                {
+                    if keep && g.tiles[i].visible {
+                        g.tiles[i].id = None;
+                        g.tiles[i].left = Some(Instant::now());
+                    } else {
+                        g.tiles.remove(i).picture.destroy();
+                    }
+                    g.dirty = true;
+                }
                 if let Some(w) = self.windows.remove(&window) {
-                    if w.visible && !self.keep.is_zero() {
+                    if w.visible && keep {
                         self.spare.keep(w, Instant::now());
                     } else {
                         w.destroy();
                     }
                 }
             }
-            Message::Visible { window, visible } => match self.windows.get_mut(&window) {
-                Some(w) => w.set_visible(visible),
-                None => self.pending.entry(window).or_default().visible = Some(visible),
-            },
-            Message::Mirror { window, mirrored } => match self.windows.get_mut(&window) {
-                Some(w) => {
-                    w.mirrored = mirrored;
-                    w.draw(check, window);
+            Message::Screen { window, screen } => {
+                let was = self.in_grid(window);
+                if screen {
+                    self.screens.insert(window);
+                } else {
+                    self.screens.remove(&window);
                 }
-                None => self.pending.entry(window).or_default().mirrored = Some(mirrored),
-            },
-            Message::Fit { window, fit } => match self.windows.get_mut(&window) {
-                Some(w) => {
-                    w.fit = fit;
-                    w.draw(check, window);
+                if was != self.in_grid(window) {
+                    self.uproot(window);
                 }
-                None => self.pending.entry(window).or_default().fit = Some(fit),
-            },
+            }
+            Message::Visible { window, visible } => {
+                if let Some(t) = self.tile_of(window) {
+                    t.visible = visible;
+                    if let Some(g) = self.grid.as_mut() {
+                        g.closed &= !visible;
+                        g.dirty = true;
+                    }
+                    return;
+                }
+                match self.windows.get_mut(&window) {
+                    Some(w) => w.set_visible(visible),
+                    None => self.pending.entry(window).or_default().visible = Some(visible),
+                }
+            }
+            Message::Mirror { window, mirrored } => {
+                if let Some(t) = self.tile_of(window) {
+                    t.picture.mirrored = mirrored;
+                    self.mark_grid();
+                    return;
+                }
+                match self.windows.get_mut(&window) {
+                    Some(w) => {
+                        w.picture.mirrored = mirrored;
+                        w.draw(check, window);
+                    }
+                    None => self.pending.entry(window).or_default().mirrored = Some(mirrored),
+                }
+            }
+            Message::Fit { window, fit } => {
+                if let Some(t) = self.tile_of(window) {
+                    t.picture.fit = fit;
+                    self.mark_grid();
+                    return;
+                }
+                match self.windows.get_mut(&window) {
+                    Some(w) => {
+                        w.picture.fit = fit;
+                        w.draw(check, window);
+                    }
+                    None => self.pending.entry(window).or_default().fit = Some(fit),
+                }
+            }
+            // The shared window has a title of its own.
+            Message::Title { .. } if self.in_grid(m.window()) => {}
             Message::Title { window, title } => match self.windows.get(&window) {
                 Some(w) => {
                     if let Ok(t) = CString::new(title) {
@@ -195,6 +398,17 @@ impl App {
         }
         // SAFETY: those are all window events, whose variant is `window`.
         let sdl_window = unsafe { ev.window.windowID };
+        if let Some(g) = self.grid.as_mut()
+            // SAFETY: the grid's window is live while the grid exists.
+            && unsafe { SDL_GetWindowID(g.window) } == sdl_window
+        {
+            if is(SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                // The user closed it: hidden until a picture is added or shown again.
+                g.closed = true;
+            }
+            g.dirty = true;
+            return;
+        }
         let check = self.check;
         let found = self.windows.iter_mut().find(|(_, w)| {
             // SAFETY: the window pointer is live while it is in the map.
@@ -240,20 +454,16 @@ impl Window {
         Some(Window {
             window,
             renderer,
-            texture: ptr::null_mut(),
-            texture_size: (0, 0),
-            has_picture: false,
-            mirrored: false,
-            fit: Fit::Contain,
+            picture: Picture::new(None, None),
             visible: true,
         })
     }
 
     /// Gives a new or taken-over window the settings its element asked for.
     fn apply(&mut self, said: Pending) {
-        self.mirrored = said.mirrored.unwrap_or(false);
-        self.fit = said.fit.unwrap_or(Fit::Contain);
-        self.has_picture = false;
+        self.picture.mirrored = said.mirrored.unwrap_or(false);
+        self.picture.fit = said.fit.unwrap_or(Fit::Contain);
+        self.picture.has_picture = false;
         if let Some(Ok(t)) = said.title.map(CString::new) {
             // SAFETY: the window is live and `t` is NUL-terminated.
             unsafe { SDL_SetWindowTitle(self.window, t.as_ptr()) };
@@ -273,8 +483,57 @@ impl Window {
         }
     }
 
-    fn upload(&mut self, width: u32, height: u32, planes: &[u8]) {
-        // SAFETY: the renderer and texture belong to this window; the planes are laid out and sized
+    fn draw(&mut self, check: bool, id: u32) {
+        if !self.picture.has_picture || !self.visible {
+            return;
+        }
+        let Some((ow, oh)) = output_size(self.renderer) else {
+            return;
+        };
+        // SAFETY: the renderer is live.
+        unsafe {
+            SDL_SetRenderDrawColor(self.renderer, 0, 0, 0, 255);
+            SDL_RenderClear(self.renderer);
+            self.picture
+                .draw(self.renderer, (0.0, 0.0, ow as f32, oh as f32));
+            if check {
+                report_samples(self.renderer, id, ow, oh);
+            }
+            SDL_RenderPresent(self.renderer);
+        }
+    }
+
+    fn destroy(self) {
+        self.picture.destroy();
+        // SAFETY: each pointer is destroyed once, after the texture made with it.
+        unsafe {
+            SDL_DestroyRenderer(self.renderer);
+            SDL_DestroyWindow(self.window);
+        }
+    }
+}
+
+/// The size of what a renderer draws into, if it has one.
+fn output_size(renderer: *mut SDL_Renderer) -> Option<(i32, i32)> {
+    let (mut w, mut h) = (0i32, 0i32);
+    // SAFETY: the renderer is live; the sizes are on the stack.
+    let ok = unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
+    (ok && w > 0 && h > 0).then_some((w, h))
+}
+
+impl Picture {
+    fn new(mirrored: Option<bool>, fit: Option<Fit>) -> Picture {
+        Picture {
+            texture: ptr::null_mut(),
+            texture_size: (0, 0),
+            has_picture: false,
+            mirrored: mirrored.unwrap_or(false),
+            fit: fit.unwrap_or(Fit::Contain),
+        }
+    }
+
+    fn upload(&mut self, renderer: *mut SDL_Renderer, width: u32, height: u32, planes: &[u8]) {
+        // SAFETY: `renderer` is live and the texture, if any, was made with it; the planes are laid out and sized
         // as `videoipc` promises (checked when the message was read).
         unsafe {
             if self.texture.is_null() || self.texture_size != (width, height) {
@@ -282,7 +541,7 @@ impl Window {
                     SDL_DestroyTexture(self.texture);
                 }
                 self.texture = SDL_CreateTexture(
-                    self.renderer,
+                    renderer,
                     SDL_PIXELFORMAT_IYUV,
                     SDL_TEXTUREACCESS_STREAMING,
                     width as i32,
@@ -317,66 +576,194 @@ impl Window {
         }
     }
 
-    fn draw(&mut self, check: bool, id: u32) {
-        if !self.has_picture || !self.visible {
+    /// Draws the picture into `cell` of what `renderer` draws, as its fit says.
+    fn draw(&self, renderer: *mut SDL_Renderer, cell: Rect) {
+        if !self.has_picture {
             return;
         }
         let (tw, th) = (self.texture_size.0 as f32, self.texture_size.1 as f32);
-        // SAFETY: the renderer and texture are live; the rectangles are on the stack.
+        let (src, dst) = place(self.fit, (tw, th), (cell.2, cell.3));
+        let src = SDL_FRect {
+            x: src.0,
+            y: src.1,
+            w: src.2,
+            h: src.3,
+        };
+        let dst = SDL_FRect {
+            x: cell.0 + dst.0,
+            y: cell.1 + dst.1,
+            w: dst.2,
+            h: dst.3,
+        };
+        let flip = if self.mirrored {
+            SDL_FLIP_HORIZONTAL
+        } else {
+            SDL_FLIP_NONE
+        };
+        // SAFETY: the texture was made with `renderer`, which is live; the rectangles are on the
+        // stack.
         unsafe {
-            let (mut ow, mut oh) = (0i32, 0i32);
-            if !SDL_GetCurrentRenderOutputSize(self.renderer, &mut ow, &mut oh)
-                || ow <= 0
-                || oh <= 0
-            {
-                return;
+            SDL_RenderTextureRotated(renderer, self.texture, &src, &dst, 0.0, ptr::null(), flip);
+        }
+    }
+
+    fn destroy(self) {
+        if !self.texture.is_null() {
+            // SAFETY: the texture is destroyed once, before its renderer.
+            unsafe { SDL_DestroyTexture(self.texture) };
+        }
+    }
+}
+
+impl Grid {
+    fn open() -> Option<Grid> {
+        // SAFETY: plain SDL calls with valid arguments; failures are checked.
+        unsafe {
+            let window =
+                SDL_CreateWindow(c"Teams call video".as_ptr(), 960, 540, SDL_WINDOW_RESIZABLE);
+            if window.is_null() {
+                eprintln!("teams-redir-video: cannot open a window: {}", sdl_error());
+                return None;
             }
-            let (src, dst) = place(self.fit, (tw, th), (ow as f32, oh as f32));
-            let src = SDL_FRect {
-                x: src.0,
-                y: src.1,
-                w: src.2,
-                h: src.3,
-            };
-            let dst = SDL_FRect {
-                x: dst.0,
-                y: dst.1,
-                w: dst.2,
-                h: dst.3,
-            };
-            SDL_SetRenderDrawColor(self.renderer, 0, 0, 0, 255);
+            let renderer = SDL_CreateRenderer(window, ptr::null());
+            if renderer.is_null() {
+                eprintln!(
+                    "teams-redir-video: cannot create a renderer: {}",
+                    sdl_error()
+                );
+                SDL_DestroyWindow(window);
+                return None;
+            }
+            SDL_SetRenderVSync(renderer, 1);
+            Some(Grid {
+                window,
+                renderer,
+                tiles: Vec::new(),
+                closed: false,
+                shown: true,
+                dirty: true,
+            })
+        }
+    }
+
+    /// Lets go of places kept for longer than `keep`; true when nothing is left.
+    fn expire(&mut self, now: Instant, keep: Duration) -> bool {
+        let before = self.tiles.len();
+        let (gone, stay): (Vec<Tile>, Vec<Tile>) = std::mem::take(&mut self.tiles)
+            .into_iter()
+            .partition(|t| t.left.is_some_and(|left| now.duration_since(left) >= keep));
+        self.tiles = stay;
+        for t in gone {
+            t.picture.destroy();
+        }
+        self.dirty |= self.tiles.len() != before;
+        self.tiles.is_empty()
+    }
+
+    /// Shows or hides the window and redraws it, if something changed.
+    fn draw(&mut self, check: bool) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let showing: Vec<&Tile> = self.tiles.iter().filter(|t| t.visible).collect();
+        let shown = !showing.is_empty() && !self.closed;
+        if shown != self.shown {
+            self.shown = shown;
+            // SAFETY: the window is live.
+            unsafe {
+                if shown {
+                    SDL_ShowWindow(self.window);
+                } else {
+                    SDL_HideWindow(self.window);
+                }
+            }
+        }
+        if !shown {
+            return;
+        }
+        let Some((ow, oh)) = output_size(self.renderer) else {
+            return;
+        };
+        let cells = grid_cells(showing.len(), (ow as f32, oh as f32), GAP);
+        // SAFETY: the renderer is live.
+        unsafe {
+            SDL_SetRenderDrawColor(self.renderer, 24, 24, 24, 255);
             SDL_RenderClear(self.renderer);
-            let flip = if self.mirrored {
-                SDL_FLIP_HORIZONTAL
-            } else {
-                SDL_FLIP_NONE
-            };
-            SDL_RenderTextureRotated(
-                self.renderer,
-                self.texture,
-                &src,
-                &dst,
-                0.0,
-                ptr::null(),
-                flip,
-            );
+            for (t, cell) in showing.iter().zip(&cells) {
+                t.picture.draw(self.renderer, *cell);
+            }
             if check {
-                report_samples(self.renderer, id, ow, oh);
+                for (t, cell) in showing.iter().zip(&cells) {
+                    let name = t.id.map_or("kept".to_owned(), |id| id.to_string());
+                    report_point(
+                        self.renderer,
+                        &format!("tile {name}"),
+                        (cell.0 + cell.2 / 2.0) as i32,
+                        (cell.1 + cell.3 / 2.0) as i32,
+                    );
+                }
             }
             SDL_RenderPresent(self.renderer);
         }
     }
 
     fn destroy(self) {
-        // SAFETY: each pointer is destroyed once, texture first.
+        for t in self.tiles {
+            t.picture.destroy();
+        }
+        // SAFETY: each pointer is destroyed once, after the textures made with it.
         unsafe {
-            if !self.texture.is_null() {
-                SDL_DestroyTexture(self.texture);
-            }
             SDL_DestroyRenderer(self.renderer);
             SDL_DestroyWindow(self.window);
         }
     }
+}
+
+/// Pixels between the pictures of the shared window, and around them.
+const GAP: f32 = 4.0;
+
+/// The cells of `n` pictures in an output of size `out`: as many columns as make a 16:9 picture
+/// largest, rows filling the height, and a last row that is not full centred.
+fn grid_cells(n: usize, out: (f32, f32), gap: f32) -> Vec<Rect> {
+    const ASPECT: f32 = 16.0 / 9.0;
+    if n == 0 {
+        return Vec::new();
+    }
+    let cell = |cols: usize| {
+        let rows = n.div_ceil(cols);
+        (
+            (out.0 - gap * (cols as f32 + 1.0)) / cols as f32,
+            (out.1 - gap * (rows as f32 + 1.0)) / rows as f32,
+        )
+    };
+    let cols = (1..=n)
+        .max_by(|a, b| {
+            let size = |cols| {
+                let (w, h) = cell(cols);
+                w.min(h * ASPECT).max(0.0)
+            };
+            // Ties go to more columns in a wide window and fewer in a tall one.
+            let tie = if out.0 >= out.1 { a.cmp(b) } else { b.cmp(a) };
+            size(*a).total_cmp(&size(*b)).then(tie)
+        })
+        .unwrap_or(1);
+    let rows = n.div_ceil(cols);
+    let (w, h) = cell(cols);
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    (0..n)
+        .map(|i| {
+            let (row, col) = (i / cols, i % cols);
+            let in_row = if row + 1 == rows { n - row * cols } else { cols } as f32;
+            let left = (out.0 - in_row * w - (in_row - 1.0) * gap) / 2.0;
+            (
+                left + col as f32 * (w + gap),
+                gap + row as f32 * (h + gap),
+                w,
+                h,
+            )
+        })
+        .collect()
 }
 
 /// `(x, y, width, height)`.
@@ -432,6 +819,26 @@ unsafe fn report_samples(renderer: *mut SDL_Renderer, id: u32, w: i32, h: i32) {
             line.push_str(&format!(" {name} {r:02X}{g:02X}{b:02X}"));
         }
         eprintln!("{line}");
+    }
+}
+
+/// Prints `<name> RRGGBB` for the colour at (x, y) of what was just drawn.
+///
+/// # Safety
+/// `renderer` must be live.
+unsafe fn report_point(renderer: *mut SDL_Renderer, name: &str, x: i32, y: i32) {
+    // SAFETY: per the contract above.
+    unsafe {
+        let rect = SDL_Rect { x, y, w: 1, h: 1 };
+        let surface = SDL_RenderReadPixels(renderer, &rect);
+        if surface.is_null() {
+            eprintln!("{name} unreadable: {}", sdl_error());
+            return;
+        }
+        let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
+        SDL_ReadSurfacePixel(surface, 0, 0, &mut r, &mut g, &mut b, &mut a);
+        SDL_DestroySurface(surface);
+        eprintln!("{name} {r:02X}{g:02X}{b:02X}");
     }
 }
 
@@ -500,7 +907,18 @@ fn main() {
             .unwrap_or(default);
         Duration::from_millis(ms)
     };
+    let tiled = match std::env::var("TEAMS_REDIR_VIDEO_LAYOUT").as_deref() {
+        Ok("tiled") => true,
+        Ok("windows") | Err(_) => false,
+        Ok(other) => {
+            eprintln!("teams-redir-video: unknown TEAMS_REDIR_VIDEO_LAYOUT {other:?}, using windows");
+            false
+        }
+    };
     let mut app = App {
+        tiled,
+        screens: HashSet::new(),
+        grid: None,
         windows: HashMap::new(),
         pending: HashMap::new(),
         first_frame: HashMap::new(),
@@ -540,6 +958,18 @@ fn main() {
         for w in app.spare.expire(Instant::now(), app.keep) {
             w.destroy();
         }
+        if let Some(g) = app.grid.as_mut() {
+            if g.expire(Instant::now(), app.keep) {
+                if let Some(g) = app.grid.take() {
+                    g.destroy();
+                }
+            } else {
+                g.draw(check);
+            }
+        }
+    }
+    if let Some(g) = app.grid.take() {
+        g.destroy();
     }
     for (_, w) in app.windows.drain() {
         w.destroy();
@@ -591,6 +1021,29 @@ mod tests {
         let (src, dst) = place(Fit::Fill, pic, out);
         assert!(close(src, (0.0, 0.0, 160.0, 90.0)));
         assert!(close(dst, (0.0, 0.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn the_grid_picks_the_columns_that_make_pictures_largest() {
+        let (w, h) = (1600.0, 900.0);
+        // One picture fills the window, less the gap.
+        assert_eq!(grid_cells(1, (w, h), 0.0), vec![(0.0, 0.0, w, h)]);
+        // Two in a wide window sit side by side; in a tall one, above each other.
+        let two = grid_cells(2, (w, h), 0.0);
+        assert_eq!((two[0].1, two[1].1, two[1].0), (0.0, 0.0, 800.0));
+        let tall = grid_cells(2, (900.0, 1600.0), 0.0);
+        assert_eq!((tall[0].0, tall[1].0, tall[1].1), (0.0, 0.0, 800.0));
+        // Four make two by two.
+        let four = grid_cells(4, (w, h), 0.0);
+        assert_eq!(four[3], (800.0, 450.0, 800.0, 450.0));
+        // Three: two on top and one centred under them.
+        let three = grid_cells(3, (w, h), 0.0);
+        assert_eq!(three[2], (400.0, 450.0, 800.0, 450.0));
+        // Gaps go around and between the pictures, which never overlap.
+        let gapped = grid_cells(4, (w, h), 4.0);
+        assert_eq!(gapped[0], (4.0, 4.0, 794.0, 444.0));
+        assert_eq!(gapped[3].0 + gapped[3].2, w - 4.0);
+        assert!(grid_cells(0, (w, h), 4.0).is_empty());
     }
 
     #[test]

@@ -145,8 +145,14 @@ impl PeerConnections {
                         return rtc_error(req, &e);
                     }
                 }
-                self.local_streams
-                    .insert(id, crate::peerconnection::LocalStream { conn, tracks });
+                self.local_streams.insert(
+                    id,
+                    crate::peerconnection::LocalStream {
+                        conn,
+                        tracks,
+                        screen: true,
+                    },
+                );
                 return ok(req, note);
             }
             let Some(camera) = devices
@@ -172,8 +178,14 @@ impl PeerConnections {
                 }
             }
         }
-        self.local_streams
-            .insert(id, crate::peerconnection::LocalStream { conn, tracks });
+        self.local_streams.insert(
+            id,
+            crate::peerconnection::LocalStream {
+                conn,
+                tracks,
+                screen: false,
+            },
+        );
         ok(req, note)
     }
 
@@ -433,32 +445,41 @@ impl PeerConnections {
         let (Some(stream), Kind::Video, None) = (e.source, e.kind, &e.bound) else {
             return String::new();
         };
-        let (tracks, local): (Vec<Arc<dyn Track>>, bool) = match self.local_streams.get(&stream) {
-            Some(s) => (s.tracks.clone(), true),
-            None => (
-                self.remote_streams
-                    .get(&stream)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|t| self.remote_tracks.get(t).cloned())
-                    .collect(),
-                false,
-            ),
+        // Each track with whether it is a shared screen.
+        let local = self.local_streams.get(&stream);
+        let tracks: Vec<(Arc<dyn Track>, bool)> = match local {
+            Some(s) => s.tracks.iter().map(|t| (t.clone(), s.screen)).collect(),
+            None => self
+                .remote_streams
+                .get(&stream)
+                .into_iter()
+                .flatten()
+                .filter_map(|n| {
+                    let t = self.remote_tracks.get(n)?;
+                    Some((t.clone(), self.screen_tracks.contains(n)))
+                })
+                .collect(),
         };
-        let Some(track) = tracks.into_iter().rfind(|t| t.kind() == Kind::Video) else {
+        let local = local.is_some();
+        let Some((track, screen)) = tracks.into_iter().rfind(|(t, _)| t.kind() == Kind::Video)
+        else {
             return ", no video track yet".into();
         };
         let window = id as u32;
-        let surface = self.surface.clone();
-        track.set_video_sink(Some(Arc::new(move |f| surface.frame(window, f))));
+        // Before the first frame, so the helper knows where the picture goes when it opens one.
+        self.surface
+            .control(videoipc::Message::Screen { window, screen });
         self.surface.control(videoipc::Message::Title {
             window,
-            title: if local {
-                "Teams: your camera".into()
-            } else {
-                "Teams call video".into()
+            title: match (local, screen) {
+                (true, true) => "Teams: your shared screen".into(),
+                (true, false) => "Teams: your camera".into(),
+                (false, true) => "Teams: shared screen".into(),
+                (false, false) => "Teams call video".into(),
             },
         });
+        let surface = self.surface.clone();
+        track.set_video_sink(Some(Arc::new(move |f| surface.frame(window, f))));
         if let Some(e) = self.elements.get_mut(&id) {
             e.bound = Some(track);
         }
@@ -855,6 +876,8 @@ fn strings(v: &Value) -> Vec<&str> {
         _ => Vec::new(),
     }
 }
+
+
 
 #[cfg(test)]
 mod tests {

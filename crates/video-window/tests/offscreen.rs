@@ -43,10 +43,15 @@ impl Helper {
 
     /// `open_delay` is `TEAMS_REDIR_VIDEO_OPEN_DELAY_MS`.
     fn start_with(open_delay: &str) -> Helper {
+        Helper::start_env(&[("TEAMS_REDIR_VIDEO_OPEN_DELAY_MS", open_delay)])
+    }
+
+    fn start_env(env: &[(&str, &str)]) -> Helper {
         let mut child = Command::new(env!("CARGO_BIN_EXE_teams-redir-video"))
             .env("SDL_VIDEODRIVER", "offscreen")
             .env("TEAMS_REDIR_VIDEO_CHECK", "1")
-            .env("TEAMS_REDIR_VIDEO_OPEN_DELAY_MS", open_delay)
+            .env("TEAMS_REDIR_VIDEO_OPEN_DELAY_MS", "0")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -103,6 +108,41 @@ impl Helper {
                 return p[2].to_owned();
             }
             assert!(!line.contains("cannot"), "helper error: {line}");
+        }
+    }
+
+    /// The next line that starts with `prefix`.
+    fn next_line(&self, prefix: &str) -> String {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("no line starting {prefix:?}"));
+            if line.starts_with(prefix) {
+                return line;
+            }
+            assert!(!line.contains("cannot"), "helper error: {line}");
+        }
+    }
+
+    /// The colour of each tile in the next draw of the shared window that has `n` of them.
+    fn next_tiles(&self, n: usize) -> Vec<(String, String)> {
+        loop {
+            let first = self.next_line("tile ");
+            let mut tiles = Vec::new();
+            let mut line = first;
+            loop {
+                let p: Vec<&str> = line.split_whitespace().collect();
+                if p.len() == 3 {
+                    tiles.push((p[1].to_owned(), p[2].to_owned()));
+                } else {
+                    break;
+                }
+                if tiles.len() == n {
+                    return tiles;
+                }
+                line = self.next_line("tile ");
+            }
         }
     }
 
@@ -223,4 +263,42 @@ fn a_stream_without_the_header_is_refused() {
     child.stdin.as_mut().unwrap().write_all(b"nope").unwrap();
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn tiled_cameras_share_one_window_and_a_shared_screen_keeps_its_own() {
+    let mut h = Helper::start_env(&[("TEAMS_REDIR_VIDEO_LAYOUT", "tiled")]);
+    h.send(&Message::Screen {
+        window: 1,
+        screen: false,
+    });
+    h.send(&split_frame(1, 64, 48, RED, RED));
+    assert_eq!(h.next_line("grid "), "grid opened");
+    assert_eq!(h.next_line("tile 1 "), "tile 1 added");
+    // A second camera joins the same window, after the first.
+    h.send(&split_frame(2, 64, 48, BLUE, BLUE));
+    assert_eq!(h.next_line("tile 2 "), "tile 2 added");
+    let tiles = h.next_tiles(2);
+    assert_eq!((tiles[0].0.as_str(), tiles[1].0.as_str()), ("1", "2"));
+    assert!(near(&tiles[0].1, (255, 0, 0), 24), "{tiles:?}");
+    assert!(near(&tiles[1].1, (0, 0, 255), 24), "{tiles:?}");
+
+    // A shared screen opens a window of its own.
+    h.send(&Message::Screen {
+        window: 7,
+        screen: true,
+    });
+    h.send(&split_frame(7, 64, 48, BLUE, RED));
+    assert_eq!(h.next_how(7), "opened");
+    let [left, _, right] = h.wait_samples(7, |_| true);
+    assert!(near(&left, (0, 0, 255), 24) && near(&right, (255, 0, 0), 24));
+
+    // A camera that leaves keeps its place for the next element, so nothing moves.
+    h.send(&Message::Close { window: 1 });
+    h.send(&split_frame(3, 64, 48, BLUE, BLUE));
+    assert_eq!(h.next_line("tile 3 "), "tile 3 reused");
+    let tiles = h.next_tiles(2);
+    assert_eq!((tiles[0].0.as_str(), tiles[1].0.as_str()), ("3", "2"), "{tiles:?}");
+    drop(h.child.stdin.take());
+    assert!(h.child.wait().unwrap().success());
 }

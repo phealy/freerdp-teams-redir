@@ -77,6 +77,12 @@ pub enum Message {
         window: u32,
         title: String,
     },
+    /// Whether the window shows a shared screen rather than a camera. Sent before the window's
+    /// first frame; a shared screen always gets a window of its own, whatever the layout.
+    Screen {
+        window: u32,
+        screen: bool,
+    },
 }
 
 const FRAME: u8 = 1;
@@ -85,6 +91,7 @@ const VISIBLE: u8 = 3;
 const MIRROR: u8 = 4;
 const FIT: u8 = 5;
 const TITLE: u8 = 6;
+const SCREEN: u8 = 7;
 
 /// Bytes of one I420 plane set.
 pub fn frame_len(width: u32, height: u32) -> usize {
@@ -114,7 +121,8 @@ impl Message {
             | Message::Visible { window, .. }
             | Message::Mirror { window, .. }
             | Message::Fit { window, .. }
-            | Message::Title { window, .. } => *window,
+            | Message::Title { window, .. }
+            | Message::Screen { window, .. } => *window,
         }
     }
 
@@ -137,6 +145,7 @@ impl Message {
             Message::Mirror { mirrored, .. } => (MIRROR, vec![u8::from(*mirrored)]),
             Message::Fit { fit, .. } => (FIT, vec![*fit as u8]),
             Message::Title { title, .. } => (TITLE, title.as_bytes().to_vec()),
+            Message::Screen { screen, .. } => (SCREEN, vec![u8::from(*screen)]),
         };
         out.push(kind);
         out.extend_from_slice(&self.window().to_le_bytes());
@@ -206,6 +215,10 @@ pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
             window,
             title: String::from_utf8(payload).map_err(|_| bad("title is not UTF-8"))?,
         },
+        SCREEN => Message::Screen {
+            window,
+            screen: flag(&payload)?,
+        },
         _ => return Err(bad("unknown message type")),
     }))
 }
@@ -245,6 +258,10 @@ mod tests {
             Message::Title {
                 window: 7,
                 title: "Teams: you".into(),
+            },
+            Message::Screen {
+                window: 7,
+                screen: true,
             },
         ] {
             assert_eq!(roundtrip(&m), m);

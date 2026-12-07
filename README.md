@@ -158,6 +158,15 @@ instead of a new one opening (`TEAMS_REDIR_VIDEO_OPEN_DELAY_MS` and `TEAMS_REDIR
 change these; the helper reads them from the environment of the FreeRDP client). If the helper cannot
 start, the call and its audio carry on without pictures, and a warning is logged.
 
+With `TEAMS_REDIR_VIDEO_LAYOUT=tiled`, every camera picture (other people's and your self view) goes
+into **one window**, "Teams call video", as a grid that picks the number of columns that makes the
+pictures largest for the window's shape. A **shared screen still opens in a window of its own**, so
+it can be made large. A picture whose element closed keeps its place for the same 5 s, and the next
+picture takes that place over, so the grid does not reshuffle each time Teams swaps elements. Closing
+the window hides it until a new picture arrives. A shared screen is recognised by the stream Teams
+sends it in (`applicationsharingVideo-…`), which was seen in meetings; a share in a one-to-one call
+may arrive differently and land in the grid.
+
 `teams-redir-video` is installed next to `libteams-redir-client.so`; `TEAMS_REDIR_VIDEO_HELPER`
 names another path. `TEAMS_REDIR_VIDEO=off` stops offering video altogether.
 
@@ -184,6 +193,7 @@ Environment variables of the FreeRDP process:
 | `TEAMS_REDIR_DEVICE_POLL_MS` | How often devices are checked for changes, which Teams is told (default 2000; `off` stops it) |
 | `TEAMS_REDIR_VIDEO_HELPER` | Path of `teams-redir-video`; default: next to the add-in, then `PATH` |
 | `TEAMS_REDIR_VIDEO_OPEN_DELAY_MS` | How long a picture must keep coming before its window opens (default 700) |
+| `TEAMS_REDIR_VIDEO_LAYOUT` | `windows` (default): a window per picture. `tiled`: all camera pictures in one window; a shared screen still gets its own |
 | `TEAMS_REDIR_VIDEO_KEEP_MS` | How long a window stays after its element closed, for the next one to take over (default 5000; 0 closes at once) |
 | `TEAMS_REDIR_CPC` | How the `cpc.1` channel answers: `honest` (default), `macstore`, `off` |
 | `TEAMS_REDIR_CLIENT_PLATFORM`, `_APP_NAME`, `_APP_VERSION`, `_FLAVOR`, `_WEBRTC`, `_WEBRTC_REDIRECTOR` | The client identity strings sent to the host |
@@ -303,8 +313,8 @@ video works in a call; sending your own screen is new and still being tested.
 ### Why does the video open in a separate window?
 
 A FreeRDP add-in has no way to draw inside the RDP window. Each video gets its own window instead
-(application id `teams-redir-video`), which you can tile or float with a window rule. See
-[Video](#video).
+(application id `teams-redir-video`), which you can tile or float with a window rule, or, with
+`TEAMS_REDIR_VIDEO_LAYOUT=tiled`, all the cameras share one window. See [Video](#video).
 
 ### I did not get a notification when someone called me.
 

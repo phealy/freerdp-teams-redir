@@ -91,6 +91,8 @@ pub(crate) struct Pc {
 pub(crate) struct LocalStream {
     pub(crate) conn: ConnId,
     pub(crate) tracks: Vec<Arc<dyn Track>>,
+    /// A capture of this desktop's screen, not a camera.
+    pub(crate) screen: bool,
 }
 
 pub(crate) struct LocalTrack {
@@ -133,6 +135,8 @@ pub struct PeerConnections {
     /// Remote tracks and the streams they belong to, by the ids this side allocated.
     pub(crate) remote_tracks: HashMap<u64, Arc<dyn Track>>,
     pub(crate) remote_streams: HashMap<u64, Vec<u64>>,
+    /// Remote tracks that carry a shared screen: their stream is `applicationsharingVideo-<n>`.
+    pub(crate) screen_tracks: std::collections::HashSet<u64>,
     /// The remote streams each mid of a peer connection has had. A section that is rejected and
     /// offered again brings a new stream, and Teams may still attach its elements to the old one.
     mid_streams: HashMap<(u64, String), Vec<u64>>,
@@ -163,6 +167,7 @@ impl PeerConnections {
             elements: HashMap::new(),
             remote_tracks: HashMap::new(),
             remote_streams: HashMap::new(),
+            screen_tracks: Default::default(),
             mid_streams: HashMap::new(),
             surface,
             advertise_video,
@@ -936,6 +941,9 @@ impl PeerConnections {
         // later: either way the track has to be findable by the ids Teams was given.
         if let Some(handle) = &t.track {
             self.remote_tracks.insert(track_n, handle.0.clone());
+            if t.stream_ids.iter().any(|s| is_screen_share_stream(s)) {
+                self.screen_tracks.insert(track_n);
+            }
             if let Some((sn, _)) = &stream {
                 let tracks = self.remote_streams.entry(*sn).or_default();
                 if !tracks.contains(&track_n) {
@@ -1251,6 +1259,13 @@ fn ice_candidate_args(c: &IceCandidateInit, local: Option<SessionDescription>) -
     }
     args.insert("candidate".into(), Value::Object(cand));
     Some(Value::Object(args))
+}
+
+
+/// Teams sends a shared screen in a stream of its own, `applicationsharingVideo-<ssrc>` (seen in
+/// meetings, 2026-11); a camera's stream has another name.
+pub(crate) fn is_screen_share_stream(stream_id: &str) -> bool {
+    stream_id.starts_with("applicationsharing")
 }
 
 #[cfg(test)]
@@ -2077,6 +2092,55 @@ mod tests {
         rig.pcs.remote_tracks[&id].clone()
     }
 
+    /// A meeting sends a shared screen in an `applicationsharingVideo-<ssrc>` stream; the helper is
+    /// told so before the first frame, and a camera's element is told it is not one.
+    #[test]
+    fn a_shared_screen_is_marked_as_one_before_its_first_frame() {
+        let (mut rig, surface) = video_rig();
+        let offer = json!([{ "type": "offer", "sdp":
+            "v=0\r\nm=video 9 X 96\r\na=mid:0\r\na=msid:main-video-1 c\r\n\
+             m=video 9 X 96\r\na=mid:1\r\na=msid:applicationsharingVideo-90906 s\r\n" }])
+        .to_string();
+        let (r, _) = rig.call(&rpc(3, 2, "setRemoteDescription", &offer));
+        let stream_of = |id: &str| {
+            r.iter()
+                .find(|m| m["rpcEventName"] == "track" && m["rpcEventArgs"]["stream"]["id"] == id)
+                .map(|m| m["rpcEventArgs"]["stream"]["rpcObjectId"].as_u64().unwrap())
+                .unwrap()
+        };
+        for (element, stream) in [
+            (10, stream_of("main-video-1")),
+            (11, stream_of("applicationsharingVideo-90906")),
+        ] {
+            element_call(
+                &mut rig,
+                "MediaElement",
+                element,
+                "createMediaElement",
+                r#"["video",""]"#,
+            );
+            let attach = format!(
+                r#"["srcObject",{{"rpcObjectType":"MediaStream","rpcObjectId":{stream}}}]"#
+            );
+            assert_eq!(
+                element_call(&mut rig, "MediaElement", element, "setAttribute", &attach)["hr"],
+                json!(0)
+            );
+        }
+        let controls = surface.controls.lock().unwrap().clone();
+        let screen = |window| {
+            controls.iter().find_map(|m| match m {
+                videoipc::Message::Screen { window: w, screen } if *w == window => Some(*screen),
+                _ => None,
+            })
+        };
+        assert_eq!((screen(10), screen(11)), (Some(false), Some(true)), "{controls:?}");
+        assert!(controls.contains(&videoipc::Message::Title {
+            window: 11,
+            title: "Teams: shared screen".into()
+        }));
+    }
+
     /// 2026-11-06, the other side turned his camera off and on again in a 1:1 call. His video
     /// section was rejected and offered again with a new stream, and Teams attached the new
     /// element to the stream it knew, so the picture stayed on the ended track.
@@ -2204,8 +2268,15 @@ mod tests {
         assert!(fake.has_sink());
         fake.deliver(&picture());
         assert_eq!(*surface.frames.lock().unwrap(), [(10, 4, 2)]);
+        assert_eq!(
+            surface.controls.lock().unwrap()[..1],
+            [videoipc::Message::Screen {
+                window: 10,
+                screen: false
+            }]
+        );
         assert!(matches!(
-            &surface.controls.lock().unwrap()[0],
+            &surface.controls.lock().unwrap()[1],
             videoipc::Message::Title { window: 10, .. }
         ));
 
