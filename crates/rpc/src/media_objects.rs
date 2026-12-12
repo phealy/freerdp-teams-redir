@@ -35,6 +35,17 @@ pub const TRANSCEIVER: &str = "RTCRtpTransceiver";
 pub const SENDER: &str = "RTCRtpSender";
 pub const DATA_CHANNEL: &str = "RTCDataChannel";
 
+fn parse_video_rect(value: &Value) -> Option<[i32; 4]> {
+    let number = |name| i32::try_from(value.get(name)?.as_i64()?).ok();
+    let rect = [
+        number("left")?,
+        number("top")?,
+        number("right")?,
+        number("bottom")?,
+    ];
+    (rect[0] <= rect[2] && rect[1] <= rect[3]).then_some(rect)
+}
+
 /// True for the object types this module handles.
 pub fn handles(object_type: &str) -> bool {
     matches!(
@@ -359,6 +370,10 @@ impl PeerConnections {
                 bound: None,
             },
         );
+        if kind == Kind::Video {
+            let rect = req.args_array().get(2).and_then(parse_video_rect);
+            self.surface.geometry(id as u32, rect, None);
+        }
         ok(req, format!("MediaElement {id} {}", req.args))
     }
 
@@ -553,11 +568,20 @@ impl PeerConnections {
             _ => None,
         };
         if let (Some(visible), true) = (visible, self.is_video(id)) {
+            let mapping = req.args_array().get(1).and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            });
+            if let Some(mapping) = mapping {
+                self.surface.geometry(id as u32, None, Some(mapping));
+            }
             self.surface.control(videoipc::Message::Visible {
                 window: id as u32,
                 visible,
             });
         }
+
         ok(
             req,
             format!("MediaElement {id} visibility {} -> {visible:?}", req.args),
@@ -922,12 +946,15 @@ fn strings(v: &Value) -> Vec<&str> {
     }
 }
 
-
 /// A constraint value: a number, or an object with `exact`, `max` or `ideal` (in that order of
 /// preference), as in `getUserMedia`.
 fn constraint_number(v: &Value) -> Option<f64> {
     v.as_f64()
-        .or_else(|| ["exact", "max", "ideal"].iter().find_map(|k| v[*k].as_f64()))
+        .or_else(|| {
+            ["exact", "max", "ideal"]
+                .iter()
+                .find_map(|k| v[*k].as_f64())
+        })
         .filter(|n| n.is_finite() && *n > 0.0)
 }
 
@@ -941,6 +968,53 @@ mod tests {
     use super::*;
     use crate::devices::fake::*;
     use crate::peerconnection::PeerConnections;
+
+    #[test]
+    fn geometry_parser_rejects_reversed_and_out_of_range_rectangles() {
+        assert_eq!(
+            parse_video_rect(&json!({"left":-100,"top":0,"right":100,"bottom":50})),
+            Some([-100, 0, 100, 50])
+        );
+        assert!(parse_video_rect(&json!({"left":100,"top":0,"right":0,"bottom":50})).is_none());
+        assert!(
+            parse_video_rect(&json!({"left":0,"top":0,"right":4294967296u64,"bottom":50}))
+                .is_none()
+        );
+        assert!(parse_video_rect(&json!({"left":0,"top":0,"right":5})).is_none());
+    }
+
+    #[test]
+    fn visibility_forwards_the_full_geometry_mapping_token() {
+        use std::sync::Mutex;
+        struct Sink(Mutex<Vec<u64>>);
+        impl crate::video::VideoSurface for Sink {
+            fn geometry(&self, _: u32, _: Option<[i32; 4]>, mapping: Option<u64>) {
+                if let Some(id) = mapping {
+                    self.0.lock().unwrap().push(id);
+                }
+            }
+            fn frame(&self, _: u32, _: &media::VideoFrame) {}
+            fn control(&self, _: videoipc::Message) {}
+        }
+        let sink = Arc::new(Sink(Mutex::new(Vec::new())));
+        let mut r = rig();
+        r.0.surface = sink.clone();
+        call(
+            &mut r,
+            "MediaElement",
+            7,
+            "createMediaElement",
+            r#"["video","",{"left":0,"top":0,"right":0,"bottom":0}]"#,
+        );
+        call(
+            &mut r,
+            "MediaElement",
+            7,
+            "notifyVisibilityChanged",
+            r#"[true,"9223415772510227732"]"#,
+        );
+        assert_eq!(*sink.0.lock().unwrap(), vec![9223415772510227732]);
+    }
 
     fn rig() -> (PeerConnections, FakeDevices) {
         let defer: crate::peerconnection::Defer = Arc::new(|_| ());
@@ -991,7 +1065,13 @@ mod tests {
                 r#"[{{"mediaStreamRpcObjectId":{s},"id":"8eb0","kind":"screenshare","label":"Session Desktop"}}]"#
             );
             assert_eq!(
-                call(&mut r, "MediaStreamTrack", t, "createMediaStreamTrack", &track)["hr"],
+                call(
+                    &mut r,
+                    "MediaStreamTrack",
+                    t,
+                    "createMediaStreamTrack",
+                    &track
+                )["hr"],
                 json!(0)
             );
             assert_eq!(r.0.local_tracks[&t].track.kind(), Kind::Video);

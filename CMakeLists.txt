@@ -3,6 +3,25 @@ project(teams-redir C)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FREERDP REQUIRED IMPORTED_TARGET freerdp3 winpr3)
+include(CheckIncludeFile)
+set(CMAKE_REQUIRED_INCLUDES ${FREERDP_INCLUDE_DIRS})
+check_include_file(freerdp/wts_services.h HAVE_FREERDP_WTS_SERVICES)
+if(HAVE_FREERDP_WTS_SERVICES)
+  include(CheckCSourceCompiles)
+  check_c_source_compiles("#include <freerdp/wts_services.h>
+    int main(void) {
+      IWTSBitmapRenderService* service = 0;
+      (void)service->lpVtbl->GetMappedRenderer;
+      return 0;
+    }" HAVE_FREERDP_BITMAP_RENDER_SERVICE)
+  if(NOT HAVE_FREERDP_BITMAP_RENDER_SERVICE)
+    set(HAVE_FREERDP_WTS_SERVICES OFF)
+  endif()
+endif()
+pkg_check_modules(SWSCALE QUIET IMPORTED_TARGET libswscale libavutil)
+if(NOT SWSCALE_FOUND)
+  set(HAVE_FREERDP_WTS_SERVICES OFF)
+endif()
 find_package(Threads REQUIRED)
 # libwebrtc's screen capture talks to xdg-desktop-portal with GDBus.
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
@@ -55,6 +74,11 @@ endif()
 
 # FreeRDP loads /dvc:teams-redir from lib<name>-client.so and calls DVCPluginEntry.
 add_library(teams-redir-client MODULE shim/shim.c)
+if(HAVE_FREERDP_WTS_SERVICES)
+  target_compile_definitions(teams-redir-client PRIVATE HAVE_FREERDP_WTS_SERVICES)
+  target_sources(teams-redir-client PRIVATE shim/video.c)
+  target_link_libraries(teams-redir-client PRIVATE PkgConfig::SWSCALE)
+endif()
 add_dependencies(teams-redir-client teams_redir_rust)
 target_include_directories(teams-redir-client PRIVATE ${CMAKE_BINARY_DIR}/include)
 target_compile_options(teams-redir-client PRIVATE -Wall -Wextra -fvisibility=hidden)
@@ -72,7 +96,24 @@ install(TARGETS teams-redir-client LIBRARY DESTINATION lib/freerdp3)
 # Drives the built module through FreeRDP's DVC plugin interface with a mock channel manager.
 enable_testing()
 add_executable(shim_test tests/shim_test.c)
+if(HAVE_FREERDP_WTS_SERVICES)
+  target_compile_definitions(shim_test PRIVATE HAVE_FREERDP_WTS_SERVICES)
+  target_sources(shim_test PRIVATE shim/video.c)
+  target_link_libraries(shim_test PRIVATE PkgConfig::SWSCALE)
+  target_include_directories(shim_test PRIVATE ${CMAKE_BINARY_DIR}/include)
+  add_test(NAME video_bridge COMMAND shim_test --video-only)
+  add_test(NAME shim_embedded COMMAND ${CMAKE_COMMAND} -E env TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/test-state
+           TEAMS_REDIR_TRANSCRIPTS=off $<TARGET_FILE:shim_test> $<TARGET_FILE:teams-redir-client> --embedded)
+endif()
 target_link_libraries(shim_test PRIVATE PkgConfig::FREERDP ${CMAKE_DL_LIBS})
 add_dependencies(shim_test teams-redir-client)
 add_test(NAME shim COMMAND ${CMAKE_COMMAND} -E env TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/test-state
          TEAMS_REDIR_TRANSCRIPTS=off $<TARGET_FILE:shim_test> $<TARGET_FILE:teams-redir-client>)
+
+# This test binary itself uses only the pre-service ABI, so it also runs on older FreeRDP.
+add_executable(shim_legacy_test tests/shim_test.c)
+target_link_libraries(shim_legacy_test PRIVATE PkgConfig::FREERDP ${CMAKE_DL_LIBS})
+add_dependencies(shim_legacy_test teams-redir-client)
+add_test(NAME shim_legacy COMMAND ${CMAKE_COMMAND} -E env
+         TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/legacy-test-state TEAMS_REDIR_TRANSCRIPTS=off
+         $<TARGET_FILE:shim_legacy_test> $<TARGET_FILE:teams-redir-client>)

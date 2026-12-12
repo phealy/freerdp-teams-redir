@@ -17,6 +17,7 @@ use videoipc::{MAGIC, Message};
 
 /// Receives what the video elements show. Called from engine threads, so it must not block.
 pub trait VideoSurface: Send + Sync {
+    fn geometry(&self, _window: u32, _rect: Option<[i32; 4]>, _mapping: Option<u64>) {}
     /// The newest picture of a window. A picture that has not been shown when the next arrives is
     /// dropped.
     fn frame(&self, window: u32, frame: &VideoFrame);

@@ -113,6 +113,11 @@ Incoming H.264 uses Constrained Baseline with non-interleaved RTP packetization
 (mode 1). Other receive codecs and the sender's advertised capabilities are
 unchanged. This does not impose a resolution limit.
 
+The embedded video service is optional too. When building against older FreeRDP
+headers, or loading the add-in on a compatible older FreeRDP/WinPR runtime without
+the service, calls retain the separate `teams-redir-video` popup windows. A modern
+client without an active bitmap-rendering service also uses that fallback.
+
 ## Tones and call notifications
 
 Teams asks the client to play a ringing tone and a call-ended tone from a URL on Microsoft's CDN.
@@ -150,7 +155,18 @@ Cameras appear in Teams' device list, and when Teams asks for a camera the add-i
 call negotiates. **The camera is on only while Teams has the video on**: muting the camera in Teams
 closes the device, so its light goes off.
 
-A FreeRDP add-in has no window to draw in, so remote pictures and your own self view are shown by
+This development branch uses FreeRDP's accepted
+[`IWTSBitmapRenderService`](https://github.com/FreeRDP/FreeRDP/blob/master/include/freerdp/wts_services.h)
+when built against headers providing it, with libswscale/libavutil available, and run in a frontend
+that offers the service. Teams' geometry mapping IDs select mapped renderers; FreeRDP handles
+placement, visible-region clipping and presentation inside the session window. The plugin converts
+I420 frames to BGRA and applies Teams' fit/mirroring settings before submitting them. Video remains
+experimental and requires live AVD/Teams validation.
+
+The upstream SDL frontend implements this service on Wayland and X11. **TODO:** support the separate
+`xfreerdp` X11 frontend through the same upstream API; no X11 adapter is included in this branch.
+
+Without an available rendering service, remote pictures and your own self view are shown by
 a small helper program, `teams-redir-video` (`crates/video-window`, SDL3, Wayland and X11), which the
 add-in starts when the first picture arrives. It opens **one ordinary window per video element**
 that Teams creates (see below for when). It honours mirroring, object-fit and visibility
@@ -318,7 +334,8 @@ video works in a call; sending your own screen is new and still being tested.
 
 ### Why does the video open in a separate window?
 
-A FreeRDP add-in has no way to draw inside the RDP window. Each video gets its own window instead
+The embedded path requires a FreeRDP frontend offering `IWTSBitmapRenderService`, such as upstream
+SDL. Otherwise, each video gets its own window instead
 (application id `teams-redir-video`), which you can tile or float with a window rule, or, with
 `TEAMS_REDIR_VIDEO_LAYOUT=tiled`, all the cameras share one window. See [Video](#video).
 

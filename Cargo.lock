@@ -1582,6 +1582,7 @@ dependencies = [
  "serde_json",
  "teams-redir-media",
  "teams-redir-rpc",
+ "teams-redir-videoipc",
 ]
 
 [[package]]

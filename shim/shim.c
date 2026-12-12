@@ -18,6 +18,9 @@
 #include <winpr/wlog.h>
 
 #include "tr_core.h"
+#ifdef HAVE_FREERDP_WTS_SERVICES
+#include "video.h"
+#endif
 
 #define TR_PLUGIN_NAME "teams-redir"
 #define TR_NUM_CHANNELS 2
@@ -25,9 +28,9 @@
  * accepted connection gets its own slot and id. */
 #define TR_MAX_CONNS 32
 
-static const char* const tr_channel_names[TR_NUM_CHANNELS + 1] = {
-	NULL, "com.microsoft.rdc.dvc.webrtc.1", "com.microsoft.rdc.dvc.cpc.1"
-};
+static const char* const tr_channel_names[TR_NUM_CHANNELS + 1] = { NULL,
+                                                                   "com.microsoft.rdc.dvc.webrtc.1",
+                                                                   "com.microsoft.rdc.dvc.cpc.1" };
 
 typedef struct TrPlugin TrPlugin;
 
@@ -63,7 +66,26 @@ struct TrPlugin
 	CRITICAL_SECTION lock;
 	TrConn conns[TR_MAX_CONNS];
 	uint32_t next_id;
+#ifdef HAVE_FREERDP_WTS_SERVICES
+	rdpContext* context;
+	tr_video_sink* video;
+#endif
 };
+
+#ifdef HAVE_FREERDP_WTS_SERVICES
+static void tr_video_control(void* user, uint32_t window, const tr_video_state* state)
+{
+	TrPlugin* p = user;
+	tr_video_sink_control(p->video, window, state);
+}
+
+static void tr_video_frame(void* user, uint32_t window, uint32_t width, uint32_t height,
+                           const uint8_t* y, const uint8_t* u, const uint8_t* v)
+{
+	TrPlugin* p = user;
+	tr_video_sink_frame(p->video, window, width, height, y, u, v);
+}
+#endif
 
 /* Caller holds the lock. */
 static TrConn* tr_find(TrPlugin* p, uint32_t id)
@@ -155,7 +177,8 @@ static UINT tr_on_data_received(IWTSVirtualChannelCallback* cb, wStream* data)
 
 	if (!data)
 		return CHANNEL_RC_OK;
-	tr_core_data(c->plugin->core, c->id, Stream_ConstPointer(data), Stream_GetRemainingLength(data));
+	tr_core_data(c->plugin->core, c->id, Stream_ConstPointer(data),
+	             Stream_GetRemainingLength(data));
 	return CHANNEL_RC_OK;
 }
 
@@ -181,8 +204,8 @@ static UINT tr_on_close(IWTSVirtualChannelCallback* cb)
 	return CHANNEL_RC_OK;
 }
 
-static UINT tr_on_new_connection(IWTSListenerCallback* lcb, IWTSVirtualChannel* channel,
-                                 BYTE* Data, BOOL* pbAccept, IWTSVirtualChannelCallback** ppCallback)
+static UINT tr_on_new_connection(IWTSListenerCallback* lcb, IWTSVirtualChannel* channel, BYTE* Data,
+                                 BOOL* pbAccept, IWTSVirtualChannelCallback** ppCallback)
 {
 	TrListener* l = (TrListener*)lcb;
 	TrPlugin* p = l->plugin;
@@ -238,6 +261,15 @@ static UINT tr_initialize(IWTSPlugin* plugin, IWTSVirtualChannelManager* mgr)
 	api.write = tr_host_write;
 	api.close = tr_host_close;
 	api.log = tr_host_log;
+#ifdef HAVE_FREERDP_WTS_SERVICES
+	p->video = tr_video_sink_new(p->context);
+	if (p->video)
+	{
+		api.video_control = tr_video_control;
+		api.video_frame = tr_video_frame;
+		WLog_Print(p->log, WLOG_INFO, "using upstream IWTSBitmapRenderService");
+	}
+#endif
 
 	/* The settings are read through the entry points saved in DVCPluginEntry. */
 	tr_session_json(p->iface.pInterface, session, sizeof(session));
@@ -262,10 +294,12 @@ static UINT tr_initialize(IWTSPlugin* plugin, IWTSVirtualChannelManager* mgr)
 		p->listeners[ch].plugin = p;
 		p->listeners[ch].ch = ch;
 
-		const UINT rc = mgr->CreateListener(mgr, tr_channel_names[ch], 0, &p->listeners[ch].iface, NULL);
+		const UINT rc =
+		    mgr->CreateListener(mgr, tr_channel_names[ch], 0, &p->listeners[ch].iface, NULL);
 		if (rc != CHANNEL_RC_OK)
 		{
-			WLog_Print(p->log, WLOG_ERROR, "CreateListener(%s) failed: %u", tr_channel_names[ch], rc);
+			WLog_Print(p->log, WLOG_ERROR, "CreateListener(%s) failed: %u", tr_channel_names[ch],
+			           rc);
 			return rc;
 		}
 		WLog_Print(p->log, WLOG_INFO, "%s: listening", tr_channel_names[ch]);
@@ -294,6 +328,9 @@ static UINT tr_terminated(IWTSPlugin* plugin)
 	 * must not be held here. */
 	tr_core_free(p->core);
 	p->core = NULL;
+#ifdef HAVE_FREERDP_WTS_SERVICES
+	tr_video_sink_free(p->video);
+#endif
 	DeleteCriticalSection(&p->lock);
 	free(p);
 	return CHANNEL_RC_OK;
@@ -318,6 +355,9 @@ UINT VCAPITYPE DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* pEntryPoints)
 	p->iface.Terminated = tr_terminated;
 	/* Initialize receives only the channel manager, so the settings ride in pInterface. */
 	p->iface.pInterface = pEntryPoints->GetRdpSettings(pEntryPoints);
+#ifdef HAVE_FREERDP_WTS_SERVICES
+	p->context = pEntryPoints->GetRdpContext ? pEntryPoints->GetRdpContext(pEntryPoints) : NULL;
+#endif
 	p->log = WLog_Get("com.freerdp.channels.teams-redir");
 	InitializeCriticalSection(&p->lock);
 
