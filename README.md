@@ -113,6 +113,33 @@ Incoming H.264 uses Constrained Baseline with non-interleaved RTP packetization
 (mode 1). Other receive codecs and the sender's advertised capabilities are
 unchanged. This does not impose a resolution limit.
 
+On Linux, independently enable H.264 hardware encoding with
+`TEAMS_REDIR_HW_ENCODE=1` and decoding with `TEAMS_REDIR_HW_DECODE=1`.
+Both default off. Intel and AMD use VA-API; NVIDIA uses NVENC/NVDEC through
+FFmpeg's CUDA support. AMD AMF encoding is also tried when available.
+The installed FFmpeg and host drivers must support the selected device.
+`LIVEKIT_PREFERRED_HW_ENCODER=nvenc|vaapi|amf` changes automatic preference.
+The old `TEAMS_REDIR_VAAPI` and `TEAMS_REDIR_HW_VIDEO` variables remain aliases
+when the corresponding new variable is unset.
+
+Each hardware encoder/decoder has its own `teams-redir-codec` process, installed
+beside the add-in. Device probes and driver calls run there, never in the RDP
+process. Bounded shared memory transports frames; decoded output is copied into
+owned I420 buffers. Missing helpers/devices, codec errors, process crashes and
+timeouts fall back to the existing software codec. Encoding resumes with a
+keyframe; decoding waits for a keyframe to avoid missing references.
+Other codecs and H.264 temporal-layer configurations retain software handling.
+The GUI has separate persisted encoding/decoding switches. Worker isolation
+contains userspace codec crashes, not GPU-wide hangs or kernel/graphics faults.
+
+Worker integration is an **optional build feature**, off by default:
+`cmake -S . -B build -DTEAMS_REDIR_CODEC_WORKERS=ON`. The test Flatpak opts in.
+Default builds retain the original in-process codec backends and need neither
+the helper nor its FFmpeg development dependencies. Direct Cargo builds opt in
+with `TEAMS_REDIR_CODEC_WORKERS=1`. Even an opted-in add-in loads and supports
+calls without the helper installed, using software codecs. The AVD launcher has
+no worker service, protocol, or executable dependency.
+
 The embedded video service is optional too. When building against older FreeRDP
 headers, or loading the add-in on a compatible older FreeRDP/WinPR runtime without
 the service, calls retain the separate `teams-redir-video` popup windows. A modern
@@ -349,9 +376,11 @@ do-not-disturb mode hides it, and the add-in does not try to get past that. See
 
 It can. It runs inside the FreeRDP client process, so a crash in native code it uses (libwebrtc,
 camera or audio drivers) ends the whole client. Rust panics are caught and only disable the add-in.
-One known case is the Intel hardware video encoder (VAAPI), which crashed the client, so it is
-**off by default**; `TEAMS_REDIR_VAAPI=1` turns it back on if you want to try it. If you hit a
-crash, a backtrace (`coredumpctl info`) is the most useful thing to report.
+The Intel VA-API encoder previously crashed inside `vaRenderPicture` on the first
+frame of a call. Linux hardware codecs now run in separate processes, so such a
+codec crash falls back to software without terminating FreeRDP. Hardware remains
+off by default. This does not isolate native camera/audio code, desktop rendering,
+or GPU-wide hangs. For an RDP-process crash, a backtrace (`coredumpctl info`) is useful.
 
 ### What does it record about my calls?
 

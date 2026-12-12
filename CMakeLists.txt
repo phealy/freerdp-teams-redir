@@ -23,6 +23,23 @@ if(NOT SWSCALE_FOUND)
   set(HAVE_FREERDP_WTS_SERVICES OFF)
 endif()
 find_package(Threads REQUIRED)
+option(TEAMS_REDIR_CODEC_WORKERS "Build optional isolated Linux hardware codecs" OFF)
+set(CODEC_WORKERS_ENABLED 0)
+if(TEAMS_REDIR_CODEC_WORKERS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(CODEC_WORKERS_ENABLED 1)
+  pkg_check_modules(CODEC_WORKER QUIET IMPORTED_TARGET libavcodec libavutil)
+  if(CODEC_WORKER_FOUND)
+    add_executable(teams-redir-codec shim/codec_worker.c)
+    set_target_properties(teams-redir-codec PROPERTIES C_STANDARD 11)
+    target_compile_options(teams-redir-codec PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(teams-redir-codec PRIVATE PkgConfig::CODEC_WORKER)
+    install(TARGETS teams-redir-codec RUNTIME DESTINATION lib/freerdp3)
+  else()
+    message(WARNING "FFmpeg not found: isolated hardware video unavailable; using software")
+  endif()
+endif()
+set(CODEC_WORKER_CONFIG ${CMAKE_BINARY_DIR}/codec-workers.config)
+file(GENERATE OUTPUT ${CODEC_WORKER_CONFIG} CONTENT "${CODEC_WORKERS_ENABLED}\n")
 # libwebrtc's screen capture talks to xdg-desktop-portal with GDBus.
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 find_program(CARGO cargo REQUIRED)
@@ -39,9 +56,10 @@ file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/crates/*.rs
 add_custom_command(
   OUTPUT ${FFI_LIB}
   COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
+          TEAMS_REDIR_CODEC_WORKERS=${CODEC_WORKERS_ENABLED}
           ${CARGO} build --release --locked -p teams-redir-ffi
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-  DEPENDS ${RUST_SOURCES} ${CMAKE_SOURCE_DIR}/Cargo.toml ${CMAKE_SOURCE_DIR}/Cargo.lock
+  DEPENDS ${RUST_SOURCES} ${CMAKE_SOURCE_DIR}/Cargo.toml ${CMAKE_SOURCE_DIR}/Cargo.lock ${CODEC_WORKER_CONFIG}
   COMMENT "cargo build teams-redir-ffi")
 
 # The C header for it.
@@ -62,9 +80,10 @@ if(SDL3_FOUND)
   add_custom_command(
     OUTPUT ${VIDEO_BIN}
     COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
+            TEAMS_REDIR_CODEC_WORKERS=${CODEC_WORKERS_ENABLED}
             ${CARGO} build --release --locked -p teams-redir-video-window
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${RUST_SOURCES} ${CMAKE_SOURCE_DIR}/Cargo.toml ${CMAKE_SOURCE_DIR}/Cargo.lock
+    DEPENDS ${RUST_SOURCES} ${CMAKE_SOURCE_DIR}/Cargo.toml ${CMAKE_SOURCE_DIR}/Cargo.lock ${CODEC_WORKER_CONFIG}
     COMMENT "cargo build teams-redir-video")
   add_custom_target(teams_redir_video ALL DEPENDS ${VIDEO_BIN})
   install(PROGRAMS ${VIDEO_BIN} DESTINATION lib/freerdp3)
