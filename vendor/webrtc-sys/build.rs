@@ -178,6 +178,14 @@ fn main() {
 
             configure_hermetic_libcxx(&mut builder, &webrtc_include);
 
+            println!("cargo:rerun-if-env-changed=TEAMS_REDIR_CODEC_WORKERS");
+            let isolated_codecs = env::var("TEAMS_REDIR_CODEC_WORKERS").as_deref() == Ok("1");
+            if isolated_codecs {
+                builder
+                    .file("src/codec_process.cpp")
+                    .define("USE_CODEC_WORKER", None);
+            }
+
             // In order to avoid any ABI mismatches we use the sysroot's headers.
             add_gio_headers(&mut builder);
 
@@ -197,120 +205,101 @@ fn main() {
                     .to_vec(),
             );
 
-            let x86 = target_arch == "x86_64" || target_arch == "i686";
-            let arm = target_arch == "aarch64" || target_arch.contains("arm");
+            if !isolated_codecs {
+                let x86 = target_arch == "x86_64" || target_arch == "i686";
+                let arm = target_arch == "aarch64" || target_arch.contains("arm");
 
-            if x86 {
-                if let Some(libva_include) = pkg_config::get_variable("libva", "includedir").ok() {
-                    // Do not use pkg_config::probe_library because libva is dlopened
-                    // and pkg_config::probe_library would link it.
-                    builder
-                        .include(libva_include)
-                        .file("src/vaapi/vaapi_display_drm.cpp")
-                        .file("src/vaapi/vaapi_h264_encoder_wrapper.cpp")
-                        .file("src/vaapi/vaapi_encoder_factory.cpp")
-                        .file("src/vaapi/h264_encoder_impl.cpp")
-                        .flag("-DUSE_VAAPI_VIDEO_CODEC=1");
-
-                    add_lazy_load_so(
-                        &mut builder,
-                        "vaapi",
-                        ["va", "va-drm"].map(String::from).to_vec(),
-                    );
-                } else {
-                    println!("cargo:warning=libva not found; building without hardware accelerated video codecs");
-                }
-            }
-
-            if arm {
-                println!("cargo:rerun-if-env-changed=LK_JETSON_MMAPI_DIR");
-                let jetson_mmapi_dir = PathBuf::from(match env::var("LK_JETSON_MMAPI_DIR") {
-                    Ok(p) => p,
-                    Err(_) => "/usr/src/jetson_multimedia_api".to_owned(),
-                });
-                let jetson_mmapi_include = jetson_mmapi_dir.join("include");
-                if jetson_mmapi_include.exists() {
-                    let jetson_classes_dir = jetson_mmapi_dir.join("samples/common/classes");
-
-                    builder
-                        .include(&jetson_mmapi_include)
-                        .include("src/jetson")
-                        .file("src/jetson/jetson_mmapi_encoder.cpp")
-                        .file("src/jetson/jetson_plane_layout.cpp")
-                        .file("src/jetson/jetson_runtime_loader.cpp")
-                        .file("src/jetson/h264_encoder_impl.cpp")
-                        .file("src/jetson/h265_encoder_impl.cpp")
-                        .file("src/jetson/av1_encoder_impl.cpp")
-                        .file("src/jetson/jetson_encoder_factory.cpp")
-                        .flag("-DUSE_JETSON_VIDEO_CODEC=1");
-
-                    let mmapi_sources = [
-                        "NvElement.cpp",
-                        "NvV4l2Element.cpp",
-                        "NvV4l2ElementPlane.cpp",
-                        "NvVideoEncoder.cpp",
-                        "NvBuffer.cpp",
-                        "NvLogging.cpp",
-                        "NvElementProfiler.cpp",
-                    ];
-                    for src in &mmapi_sources {
-                        let src_path = jetson_classes_dir.join(src);
-                        if src_path.exists() {
-                            builder.file(&src_path);
-                        } else {
-                            println!(
-                                "cargo:warning=Jetson MMAPI source not found: {}",
-                                src_path.display()
-                            );
-                        }
+                if x86 {
+                    if let Some(libva_include) = pkg_config::get_variable("libva", "includedir").ok() {
+                        builder
+                            .include(libva_include)
+                            .file("src/vaapi/vaapi_display_drm.cpp")
+                            .file("src/vaapi/vaapi_h264_encoder_wrapper.cpp")
+                            .file("src/vaapi/vaapi_encoder_factory.cpp")
+                            .file("src/vaapi/h264_encoder_impl.cpp")
+                            .flag("-DUSE_VAAPI_VIDEO_CODEC=1");
+                        add_lazy_load_so(
+                            &mut builder,
+                            "vaapi",
+                            ["va", "va-drm"].map(String::from).to_vec(),
+                        );
+                    } else {
+                        println!("cargo:warning=libva not found; building without hardware accelerated video codecs");
                     }
-
-                    // libv4l2/libnvv4l2 and libnvbufsurface are dlopened at
-                    // runtime (see src/jetson/jetson_runtime_loader.cpp), so
-                    // the same aarch64 binary loads on non-Jetson systems
-                    // where those libraries are absent.
-                    add_lazy_load_so(
-                        &mut builder,
-                        "jetson",
-                        ["v4l2", "nvbufsurface"].map(String::from).to_vec(),
-                    );
                 }
-            }
 
-            if x86 || arm {
-                let cuda_home = PathBuf::from(match env::var("CUDA_HOME") {
-                    Ok(p) => p,
-                    Err(_) => "/usr/local/cuda".to_owned(),
-                });
-                let cuda_include_dir = cuda_home.join("include");
+                if arm {
+                    println!("cargo:rerun-if-env-changed=LK_JETSON_MMAPI_DIR");
+                    let jetson_mmapi_dir = PathBuf::from(match env::var("LK_JETSON_MMAPI_DIR") {
+                        Ok(p) => p,
+                        Err(_) => "/usr/src/jetson_multimedia_api".to_owned(),
+                    });
+                    let jetson_mmapi_include = jetson_mmapi_dir.join("include");
+                    if jetson_mmapi_include.exists() {
+                        let jetson_classes_dir = jetson_mmapi_dir.join("samples/common/classes");
+                        builder
+                            .include(&jetson_mmapi_include)
+                            .include("src/jetson")
+                            .file("src/jetson/jetson_mmapi_encoder.cpp")
+                            .file("src/jetson/jetson_plane_layout.cpp")
+                            .file("src/jetson/jetson_runtime_loader.cpp")
+                            .file("src/jetson/h264_encoder_impl.cpp")
+                            .file("src/jetson/h265_encoder_impl.cpp")
+                            .file("src/jetson/av1_encoder_impl.cpp")
+                            .file("src/jetson/jetson_encoder_factory.cpp")
+                            .flag("-DUSE_JETSON_VIDEO_CODEC=1");
+                        for src in [
+                            "NvElement.cpp", "NvV4l2Element.cpp", "NvV4l2ElementPlane.cpp",
+                            "NvVideoEncoder.cpp", "NvBuffer.cpp", "NvLogging.cpp",
+                            "NvElementProfiler.cpp",
+                        ] {
+                            let src_path = jetson_classes_dir.join(src);
+                            if src_path.exists() {
+                                builder.file(&src_path);
+                            } else {
+                                println!("cargo:warning=Jetson MMAPI source not found: {}", src_path.display());
+                            }
+                        }
+                        add_lazy_load_so(
+                            &mut builder,
+                            "jetson",
+                            ["v4l2", "nvbufsurface"].map(String::from).to_vec(),
+                        );
+                    }
+                }
 
-                // libcuda and libnvcuvid are dlopened, so do not link them.
-                if cuda_include_dir.join("cuda.h").exists() {
-                    builder
-                        .include(cuda_include_dir)
-                        .flag("-Isrc/nvidia/NvCodec/include")
-                        .flag("-Isrc/nvidia/NvCodec/NvCodec")
-                        .file("src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp")
-                        .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.cpp")
-                        .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoderCuda.cpp")
-                        .file("src/nvidia/h264_encoder_impl.cpp")
-                        .file("src/nvidia/h265_encoder_impl.cpp")
-                        .file("src/nvidia/av1_encoder_impl.cpp")
-                        .file("src/nvidia/h264_decoder_impl.cpp")
-                        .file("src/nvidia/h265_decoder_impl.cpp")
-                        .file("src/nvidia/nvidia_decoder_factory.cpp")
-                        .file("src/nvidia/nvidia_encoder_factory.cpp")
-                        .file("src/nvidia/cuda_context.cpp")
-                        .flag("-Wno-deprecated-declarations")
-                        .flag("-DUSE_NVIDIA_VIDEO_CODEC=1");
-
-                    add_lazy_load_so(
-                        &mut builder,
-                        "nvidia",
-                        ["cuda", "nvcuvid"].map(String::from).to_vec(),
-                    );
-                } else {
-                    println!("cargo:warning=cuda.h not found; building without hardware accelerated video codec support for NVidia GPUs");
+                if x86 || arm {
+                    let cuda_home = PathBuf::from(match env::var("CUDA_HOME") {
+                        Ok(p) => p,
+                        Err(_) => "/usr/local/cuda".to_owned(),
+                    });
+                    let cuda_include_dir = cuda_home.join("include");
+                    if cuda_include_dir.join("cuda.h").exists() {
+                        builder
+                            .include(cuda_include_dir)
+                            .flag("-Isrc/nvidia/NvCodec/include")
+                            .flag("-Isrc/nvidia/NvCodec/NvCodec")
+                            .file("src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp")
+                            .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.cpp")
+                            .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoderCuda.cpp")
+                            .file("src/nvidia/h264_encoder_impl.cpp")
+                            .file("src/nvidia/h265_encoder_impl.cpp")
+                            .file("src/nvidia/av1_encoder_impl.cpp")
+                            .file("src/nvidia/h264_decoder_impl.cpp")
+                            .file("src/nvidia/h265_decoder_impl.cpp")
+                            .file("src/nvidia/nvidia_decoder_factory.cpp")
+                            .file("src/nvidia/nvidia_encoder_factory.cpp")
+                            .file("src/nvidia/cuda_context.cpp")
+                            .flag("-Wno-deprecated-declarations")
+                            .flag("-DUSE_NVIDIA_VIDEO_CODEC=1");
+                        add_lazy_load_so(
+                            &mut builder,
+                            "nvidia",
+                            ["cuda", "nvcuvid"].map(String::from).to_vec(),
+                        );
+                    } else {
+                        println!("cargo:warning=cuda.h not found; building without hardware accelerated video codec support for NVidia GPUs");
+                    }
                 }
             }
 

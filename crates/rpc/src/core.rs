@@ -18,10 +18,10 @@ use crate::devices::{Device, DeviceSource, SystemDevices, media_device_infos};
 use crate::host::{Channel, ConnId, Host, LogLevel};
 use crate::media_objects;
 use crate::mediadevices;
-use crate::screens;
 use crate::notify::{self, Notifier};
 use crate::peerconnection::{self, Deferred, PeerConnections};
 use crate::redirector;
+use crate::screens;
 
 /// Merge patch for the `ClientHello`, read at every `VMHello`; see `proto::patch`.
 pub const CLIENT_HELLO_PATCH: &str = "clienthello-patch.json";
@@ -63,7 +63,7 @@ impl Core {
 
     pub fn with_devices(
         host: Arc<dyn Host>,
-        config: Config,
+        mut config: Config,
         session: SessionInfo,
         devices: Arc<dyn DeviceSource>,
         engine: Arc<dyn MediaEngine>,
@@ -79,11 +79,16 @@ impl Core {
         });
         // Pictures go to the helper that owns the video windows, unless video is switched off.
         let surface: Arc<dyn crate::video::VideoSurface> = if config.video {
-            let log_host = host.clone();
-            Arc::new(crate::video::HelperSurface::new(
-                config.video_helper.clone(),
-                Arc::new(move |m| log_host.log(LogLevel::Warn, m)),
-            ))
+            if let Some(surface) = host.video_surface() {
+                config.embedded_video = true;
+                surface
+            } else {
+                let log_host = host.clone();
+                Arc::new(crate::video::HelperSurface::new(
+                    config.video_helper.clone(),
+                    Arc::new(move |m| log_host.log(LogLevel::Warn, m)),
+                ))
+            }
         } else {
             Arc::new(crate::video::NullSurface)
         };
@@ -111,8 +116,7 @@ impl Core {
                 let join = thread::Builder::new()
                     .name("teams-redir-dev".into())
                     .spawn(move || {
-                        while let Err(mpsc::RecvTimeoutError::Timeout) =
-                            stop_rx.recv_timeout(every)
+                        while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(every)
                         {
                             if tx.send(Input::Devices(devices.list())).is_err() {
                                 break;
@@ -802,7 +806,10 @@ mod tests {
         let events = device_events(&host, 1);
         assert_eq!(events.len(), 1, "{events:?}");
         let ev = &events[0];
-        assert_eq!(ev["rpcEventTarget"], json!({"rpcObjectType": "MediaDevices"}));
+        assert_eq!(
+            ev["rpcEventTarget"],
+            json!({"rpcObjectType": "MediaDevices"})
+        );
         assert_eq!(ev["hr"], json!(0));
         let list = ev["rpcEventArgs"]["mediaDevices"].as_array().unwrap();
         assert!(list.iter().any(|d| d["deviceId"] == json!("headset")));
@@ -819,7 +826,11 @@ mod tests {
     fn the_watcher_notices_a_change_by_itself() {
         let host = Arc::new(MockHost::default());
         let source = Arc::new(ChangingDevices(Mutex::new(Ok(vec![mic("laptop", true)]))));
-        let c = core_with_source(&host, &[("TEAMS_REDIR_DEVICE_POLL_MS", "200")], source.clone());
+        let c = core_with_source(
+            &host,
+            &[("TEAMS_REDIR_DEVICE_POLL_MS", "200")],
+            source.clone(),
+        );
         c.channel_opened(1, Channel::Webrtc);
         c.data(1, ENUMERATE);
         c.flush();

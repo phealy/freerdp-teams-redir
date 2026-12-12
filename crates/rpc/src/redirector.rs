@@ -42,6 +42,12 @@ pub fn handle(
 ) -> Option<Outcome> {
     match req.name.as_str() {
         "setVersionInfo" => Some(set_version_info(config, session, devices, req)),
+        // Per-element placement and occlusion come from MS-RDPEGT mappings. This is
+        // redirector-wide metadata, not the destination rectangle of a video tile.
+        "notifyClipRectChanged" if config.embedded_video => Some(Outcome {
+            replies: envelope::ok_empty(req).into_iter().collect(),
+            note: Some("redirector clip notification; using per-element geometry mappings".into()),
+        }),
         // `rtcSession` is not in the Windows add-in; the unknown-method reply it gets from the core
         // is what the shipped client sends (`msrdc-reply-structures.md` §3a). Its arguments are
         // logged by the core.
@@ -125,7 +131,7 @@ pub fn session_info_args(config: &Config, session: &SessionInfo, microphone: boo
         },
         "session": { "vdiMode": 0, "endpointId": config.endpoint_id() },
         "features": {
-            "clipRectMode": "disabled",
+            "clipRectMode": if config.embedded_video { "clipRegion" } else { "disabled" },
             "screenshare": if config.screen_share { "enabled" } else { "disabled" },
             "multimonitorscreenshare": "disabled",
                         "unifiedplan": "enabled",
@@ -244,7 +250,10 @@ mod tests {
         let on = session_info_args(&config(), &s, true);
         assert_eq!(on["features"]["screenshare"], json!("enabled"));
         assert_eq!(on["features"]["multimonitorscreenshare"], json!("disabled"));
-        for (key, value) in [("TEAMS_REDIR_SCREENSHARE", "off"), ("TEAMS_REDIR_VIDEO", "off")] {
+        for (key, value) in [
+            ("TEAMS_REDIR_SCREENSHARE", "off"),
+            ("TEAMS_REDIR_VIDEO", "off"),
+        ] {
             let off = Config::from_lookup(move |k| (k == key).then(|| value.to_owned()));
             assert!(!off.screen_share);
             let args = session_info_args(&off, &s, true);

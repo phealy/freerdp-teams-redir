@@ -17,3 +17,4 @@ libwebrtc = ["media/libwebrtc"]
 rpc.workspace = true
 media.workspace = true
 serde_json.workspace = true
+videoipc.workspace = true

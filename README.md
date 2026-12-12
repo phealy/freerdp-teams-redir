@@ -107,6 +107,39 @@ a command with the module overlaid in a private user namespace and changes nothi
 
 `TEAMS_REDIR_DISABLE=1` in the environment of the FreeRDP process turns the add-in off.
 
+### Video codec defaults
+
+Incoming H.264 uses Constrained Baseline with non-interleaved RTP packetization
+(mode 1). Other receive codecs and the sender's advertised capabilities are
+unchanged. This does not impose a resolution limit.
+
+On Linux, independently enable H.264 hardware encoding with
+`TEAMS_REDIR_HW_ENCODE=1` and decoding with `TEAMS_REDIR_HW_DECODE=1`.
+Both default off. Intel and AMD use VA-API; NVIDIA uses NVENC/NVDEC through
+FFmpeg's CUDA support. AMD AMF encoding is also tried when available.
+The installed FFmpeg and host drivers must support the selected device.
+`LIVEKIT_PREFERRED_HW_ENCODER=nvenc|vaapi|amf` changes automatic preference.
+The old `TEAMS_REDIR_VAAPI` and `TEAMS_REDIR_HW_VIDEO` variables remain aliases
+when the corresponding new variable is unset.
+
+Each hardware encoder/decoder has its own `teams-redir-codec` process, installed
+beside the add-in. Device probes and driver calls run there, never in the RDP
+process. Bounded shared memory transports frames; decoded output is copied into
+owned I420 buffers. Missing helpers/devices, codec errors, process crashes and
+timeouts fall back to the existing software codec. Encoding resumes with a
+keyframe; decoding waits for a keyframe to avoid missing references.
+Other codecs and H.264 temporal-layer configurations retain software handling.
+The GUI has separate persisted encoding/decoding switches. Worker isolation
+contains userspace codec crashes, not GPU-wide hangs or kernel/graphics faults.
+
+Worker integration is an **optional build feature**, off by default:
+`cmake -S . -B build -DTEAMS_REDIR_CODEC_WORKERS=ON`. The test Flatpak opts in.
+Default builds retain the original in-process codec backends and need neither
+the helper nor its FFmpeg development dependencies. Direct Cargo builds opt in
+with `TEAMS_REDIR_CODEC_WORKERS=1`. Even an opted-in add-in loads and supports
+calls without the helper installed, using software codecs. The AVD launcher has
+no worker service, protocol, or executable dependency.
+
 ## Tones and call notifications
 
 Teams asks the client to play a ringing tone and a call-ended tone from a URL on Microsoft's CDN.
@@ -144,7 +177,18 @@ Cameras appear in Teams' device list, and when Teams asks for a camera the add-i
 call negotiates. **The camera is on only while Teams has the video on**: muting the camera in Teams
 closes the device, so its light goes off.
 
-A FreeRDP add-in has no window to draw in, so remote pictures and your own self view are shown by
+This development branch uses FreeRDP's accepted
+[`IWTSBitmapRenderService`](https://github.com/FreeRDP/FreeRDP/blob/master/include/freerdp/wts_services.h)
+when built against headers providing it, with libswscale/libavutil available, and run in a frontend
+that offers the service. Teams' geometry mapping IDs select mapped renderers; FreeRDP handles
+placement, visible-region clipping and presentation inside the session window. The plugin converts
+I420 frames to BGRA and applies Teams' fit/mirroring settings before submitting them. Video remains
+experimental and requires live AVD/Teams validation.
+
+The upstream SDL frontend implements this service on Wayland and X11. **TODO:** support the separate
+`xfreerdp` X11 frontend through the same upstream API; no X11 adapter is included in this branch.
+
+Without an available rendering service, remote pictures and your own self view are shown by
 a small helper program, `teams-redir-video` (`crates/video-window`, SDL3, Wayland and X11), which the
 add-in starts when the first picture arrives. It opens **one ordinary window per video element**
 that Teams creates (see below for when). It honours mirroring, object-fit and visibility
@@ -312,7 +356,8 @@ video works in a call; sending your own screen is new and still being tested.
 
 ### Why does the video open in a separate window?
 
-A FreeRDP add-in has no way to draw inside the RDP window. Each video gets its own window instead
+The embedded path requires a FreeRDP frontend offering `IWTSBitmapRenderService`, such as upstream
+SDL. Otherwise, each video gets its own window instead
 (application id `teams-redir-video`), which you can tile or float with a window rule, or, with
 `TEAMS_REDIR_VIDEO_LAYOUT=tiled`, all the cameras share one window. See [Video](#video).
 
@@ -326,9 +371,11 @@ do-not-disturb mode hides it, and the add-in does not try to get past that. See
 
 It can. It runs inside the FreeRDP client process, so a crash in native code it uses (libwebrtc,
 camera or audio drivers) ends the whole client. Rust panics are caught and only disable the add-in.
-One known case is the Intel hardware video encoder (VAAPI), which crashed the client, so it is
-**off by default**; `TEAMS_REDIR_VAAPI=1` turns it back on if you want to try it. If you hit a
-crash, a backtrace (`coredumpctl info`) is the most useful thing to report.
+The Intel VA-API encoder previously crashed inside `vaRenderPicture` on the first
+frame of a call. Linux hardware codecs now run in separate processes, so such a
+codec crash falls back to software without terminating FreeRDP. Hardware remains
+off by default. This does not isolate native camera/audio code, desktop rendering,
+or GPU-wide hangs. For an RDP-process crash, a backtrace (`coredumpctl info`) is useful.
 
 ### What does it record about my calls?
 

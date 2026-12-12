@@ -36,6 +36,10 @@ bundled: `MultiplexingRequiredForMediaWithSameLabel`), the PipeWire screen captu
 libwebrtc otherwise requires (the portal needs only D-Bus and PipeWire), and in
 `src/video_encoder_factory.cpp`:
 
-- The VAAPI H.264 encoder is only offered when `TEAMS_REDIR_VAAPI=1`. libwebrtc otherwise picks it
-  whenever libva opens a display, and on Intel (iHD driver) it segfaulted inside `vaRenderPicture`
-  on the first frame of a call. Software OpenH264 is used instead.
+- Linux H.264 hardware codecs are independently opt-in with `TEAMS_REDIR_HW_ENCODE`
+  and `TEAMS_REDIR_HW_DECODE`. VA-API (Intel/AMD), NVENC/NVDEC (NVIDIA), and AMF
+  encoding run through a separate FFmpeg helper, including device probes.
+  This is gated by the optional `TEAMS_REDIR_CODEC_WORKERS` build setting
+  (default OFF); original in-process backends remain the default build.
+  Intel iHD previously segfaulted in `vaRenderPicture` on a call's first frame;
+  worker failure now switches to software, not a FreeRDP-process crash.

@@ -30,7 +30,7 @@ use libwebrtc::peer_connection_factory::{
 use libwebrtc::rtp_parameters::RtpCapabilities as LwCaps;
 use libwebrtc::rtp_transceiver::{RtpTransceiver, RtpTransceiverDirection, RtpTransceiverInit};
 use libwebrtc::session_description::{SdpType as LwSdpType, SessionDescription as LwSdp};
-use libwebrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+use libwebrtc::video_frame::{BoxVideoFrame, I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_stream::native::NativeVideoStream;
@@ -65,7 +65,13 @@ impl LkEngine {
         self.inner
             .get_or_init(|| {
                 let rt = Builder::new_multi_thread()
-                    .worker_threads(1)
+                    .worker_threads(
+                        std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(1)
+                            .saturating_sub(2)
+                            .max(1),
+                    )
                     .thread_name("teams-redir-rtc")
                     .enable_time()
                     .build()
@@ -890,14 +896,8 @@ impl Track for LkTrack {
             return;
         };
         let _runtime = rt.enter();
-        let mut stream = NativeVideoStream::new(video.clone());
-        *task = Some(rt.spawn(async move {
-            while let Some(frame) = stream.next().await {
-                if let Some(f) = tight_i420(frame.buffer.as_ref()) {
-                    sink(&f);
-                }
-            }
-        }));
+        let stream = NativeVideoStream::new(video.clone());
+        *task = Some(rt.spawn(forward_video_frames(stream, sink)));
     }
 
     fn apply_constraints(&self, constraints: VideoConstraints) {
@@ -908,6 +908,19 @@ impl Track for LkTrack {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+async fn forward_video_frames<S>(mut stream: S, sink: VideoSink)
+where
+    S: tokio_stream::Stream<Item = BoxVideoFrame> + Unpin,
+{
+    while let Some(frame) = stream.next().await {
+        if let Some(f) = tight_i420(frame.buffer.as_ref()) {
+            sink(&f);
+        }
+        // NativeVideoStream can remain ready without consuming Tokio's cooperative budget.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -1125,6 +1138,42 @@ mod tests {
         }));
         rx.recv_timeout(Duration::from_secs(10))
             .expect("engine call timed out")
+    }
+
+    #[test]
+    fn busy_video_sink_does_not_starve_other_streams() {
+        let rt = Builder::new_current_thread().build().unwrap();
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let tasks: Vec<_> = (0..2)
+            .map(|id| {
+                let frames = tokio_stream::iter((0..8).map(|timestamp_us| -> BoxVideoFrame {
+                    VideoFrame {
+                        rotation: VideoRotation::VideoRotation0,
+                        timestamp_us,
+                        frame_metadata: None,
+                        buffer: Box::new(I420Buffer::new(2, 2)),
+                    }
+                }));
+                let log = deliveries.clone();
+                rt.spawn(forward_video_frames(
+                    frames,
+                    Arc::new(move |_| log.lock().unwrap().push(id)),
+                ))
+            })
+            .collect();
+        rt.block_on(async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        let log = deliveries.lock().unwrap();
+        for id in 0..2 {
+            assert_eq!(log.iter().filter(|&&seen| seen == id).count(), 8);
+            assert!(
+                log.iter().position(|&seen| seen == id).unwrap() < 8,
+                "one busy stream exhausted its frames before the other ran: {log:?}"
+            );
+        }
     }
 
     #[test]

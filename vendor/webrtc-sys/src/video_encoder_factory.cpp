@@ -39,6 +39,9 @@
 #include "media/engine/simulcast_encoder_adapter.h"
 #include "rtc_base/logging.h"
 #include "rust/cxx.h"
+#if defined(USE_CODEC_WORKER)
+#include "codec_process.h"
+#endif
 #if defined(RTC_USE_LIBAOM_AV1_ENCODER)
 #include "api/video_codecs/video_encoder_factory_template_libaom_av1_adapter.h"
 #endif
@@ -317,6 +320,14 @@ rust::Vec<VideoEncoderBackend> video_encoder_backend_list() {
   bool has_hardware_backend = false;
   bool hardware_backend_listed = false;
 
+#if defined(USE_CODEC_WORKER)
+  if (IsolatedEncodingEnabled()) {
+    backends.push_back(VideoEncoderBackend::Nvenc);
+    backends.push_back(VideoEncoderBackend::Vaapi);
+    has_hardware_backend = true;
+  }
+#endif
+
 #ifdef __APPLE__
   backends.push_back(VideoEncoderBackend::VideoToolbox);
   has_hardware_backend = true;
@@ -375,6 +386,7 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
       CreateAndroidVideoEncoderFactory());
 #endif
 
+#if !defined(USE_CODEC_WORKER)
   AddJetsonFactory(factories_);
 
   const PreferredHwEncoderConfig preferred_hw_encoder =
@@ -386,6 +398,7 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
     AddNvencFactory(factories_, preferred_hw_encoder.explicitly_set);
     AddVaapiFactory(factories_, false);
   }
+#endif
 }
 
 std::vector<webrtc::SdpVideoFormat>
@@ -441,6 +454,15 @@ VideoEncoderFactory::InternalFactory::GetImplementations() const {
   }
 
   for (const auto& format : Factory().GetImplementations()) {
+#if defined(USE_CODEC_WORKER)
+    if (IsolatedEncodingEnabled() &&
+        EqualsIgnoreAsciiCase(format.name, webrtc::kH264CodecName)) {
+      for (const auto backend : {VideoEncoderBackend::Hardware,
+                                 VideoEncoderBackend::Nvenc,
+                                 VideoEncoderBackend::Vaapi})
+        formats.push_back(WithBackend(format, backend));
+    }
+#endif
     formats.push_back(WithBackend(format, VideoEncoderBackend::Software));
   }
 
@@ -522,6 +544,20 @@ VideoEncoderFactory::InternalFactory::Create(
   auto requested_backend = BackendFromFormat(format);
   auto stripped_format = StripBackendParameter(format);
   bool requested_backend_unavailable = false;
+
+#if defined(USE_CODEC_WORKER)
+  if (IsolatedEncodingEnabled() &&
+      EqualsIgnoreAsciiCase(stripped_format.name, webrtc::kH264CodecName) &&
+      requested_backend != VideoEncoderBackend::Software &&
+      requested_backend != VideoEncoderBackend::PreEncoded &&
+      requested_backend != VideoEncoderBackend::VideoToolbox) {
+    auto original_format = webrtc::FuzzyMatchSdpVideoFormat(
+        Factory().GetSupportedFormats(), stripped_format);
+    if (original_format)
+      return CreateIsolatedH264Encoder(Factory().Create(env, *original_format),
+                                       format);
+  }
+#endif
 
   if (requested_backend == VideoEncoderBackend::Software) {
     auto original_format =

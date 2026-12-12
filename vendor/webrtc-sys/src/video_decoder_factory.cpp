@@ -19,6 +19,7 @@
 #include <modules/video_coding/codecs/av1/av1_svc_config.h>
 #include "api/environment/environment.h"
 #include "api/video_codecs/av1_profile.h"
+#include "api/video_codecs/h264_profile_level_id.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "livekit/objc_video_factory.h"
 #include "media/base/media_constants.h"
@@ -37,6 +38,10 @@
 
 #if defined(USE_NVIDIA_VIDEO_CODEC)
 #include "nvidia/nvidia_decoder_factory.h"
+#endif
+
+#if defined(USE_CODEC_WORKER)
+#include "codec_process.h"
 #endif
 
 namespace livekit_ffi {
@@ -115,6 +120,18 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
   formats.push_back(webrtc::SdpVideoFormat(
       webrtc::SdpVideoFormat::AV1Profile0(),
       webrtc::LibaomAv1EncoderSupportedScalabilityModes()));
+  // Use the common WebRTC Constrained Baseline/non-interleaved H264 format.
+  std::erase_if(formats, [](const webrtc::SdpVideoFormat& format) {
+    if (!absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName))
+      return false;
+    const auto profile =
+        webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
+    const auto mode = format.parameters.find("packetization-mode");
+    return !profile ||
+           profile->profile !=
+               webrtc::H264Profile::kProfileConstrainedBaseline ||
+           mode == format.parameters.end() || mode->second != "1";
+  });
   return formats;
 }
 
@@ -169,8 +186,13 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
   if (absl::EqualsIgnoreCase(format.name, webrtc::kVp9CodecName))
     return webrtc::VP9Decoder::Create();
   if (absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName) &&
-      internal_h264_decoder_works_)
+      internal_h264_decoder_works_) {
+#if defined(USE_CODEC_WORKER)
+    return CreateIsolatedH264Decoder(webrtc::H264Decoder::Create());
+#else
     return webrtc::H264Decoder::Create();
+#endif
+  }
 
 
 #if defined(RTC_DAV1D_IN_INTERNAL_DECODER_FACTORY)

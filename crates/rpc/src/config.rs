@@ -44,6 +44,8 @@ pub struct Identity {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Set by the host only when a frontend-neutral compositor is available.
+    pub embedded_video: bool,
     pub enabled: bool,
     pub cpc: CpcMode,
     pub state_dir: PathBuf,
@@ -173,6 +175,7 @@ impl Config {
             vdi_vendor: 5,
         };
         Config {
+            embedded_video: false,
             enabled: var("TEAMS_REDIR_DISABLE").as_deref() != Some("1"),
             cpc,
             state_dir,

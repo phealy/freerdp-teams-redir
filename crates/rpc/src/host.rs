@@ -31,6 +31,9 @@ pub type ConnId = u32;
 /// What the core needs from the process it runs in. Called from the dispatcher thread, so the
 /// implementation must be thread-safe.
 pub trait Host: Send + Sync + 'static {
+    fn video_surface(&self) -> Option<std::sync::Arc<dyn crate::video::VideoSurface>> {
+        None
+    }
     /// Sends one complete message on a connection. Returns false if it could not be sent.
     fn write(&self, conn: ConnId, data: &[u8]) -> bool;
     /// Closes a connection (used when the core disables itself after a panic).
