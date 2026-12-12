@@ -27,8 +27,8 @@ typedef struct
 	IWTSBitmapRenderer* renderer;
 	struct SwsContext* converter;
 	UINT32 width, height, targetWidth, targetHeight;
-        INT32 targetLeft, targetTop;
-        BYTE* source;
+	INT32 targetLeft, targetTop;
+	BYTE* source;
 	BYTE* output;
 	BYTE* mirrored;
 	size_t sourceCapacity, outputCapacity, mirroredCapacity;
@@ -55,15 +55,15 @@ static BOOL reserve(BYTE** buffer, size_t* capacity, size_t size)
 
 /* The upstream service accepts BGRA, not I420, fit or mirroring metadata. Prepare only
  * the element's bitmap here; FreeRDP owns placement, clipping and presentation. */
-static void remove_renderer(TrVideoElement *e);
+static void remove_renderer(TrVideoElement* e);
 
 static HRESULT present(TrVideoElement* e)
 {
 	if (e->closed || !e->renderer || !e->width || !e->height)
 		return S_FALSE;
-        if (e->state.clip_enabled && (!e->targetWidth || !e->targetHeight))
-          return S_FALSE;
-        UINT32 width = e->targetWidth ? e->targetWidth : e->width;
+	if (e->state.clip_enabled && (!e->targetWidth || !e->targetHeight))
+		return S_FALSE;
+	UINT32 width = e->targetWidth ? e->targetWidth : e->width;
 	UINT32 height = e->targetHeight ? e->targetHeight : e->height;
 	if (width > TR_MAX_FRAME || height > TR_MAX_FRAME)
 	{
@@ -130,42 +130,34 @@ static HRESULT present(TrVideoElement* e)
 		pixels = e->mirrored;
 	}
 	const GUID bgra = { 0 };
-        /* Media Foundation ARGB32: BGRA byte order with meaningful alpha. */
-        const GUID argb = {0x00000015,
-                           0x0000,
-                           0x0010,
-                           {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
-        BOOL alpha = FALSE;
-        if (e->state.clip_enabled) {
-          const INT64 l = MAX(0, MIN(e->targetWidth, (INT64)e->state.clip_left -
-                                                         e->targetLeft));
-          const INT64 t = MAX(
-              0, MIN(e->targetHeight, (INT64)e->state.clip_top - e->targetTop));
-          const INT64 r =
-              MAX(0, MIN(e->targetWidth,
-                         (INT64)e->state.clip_right - e->targetLeft));
-          const INT64 b =
-              MAX(0, MIN(e->targetHeight,
-                         (INT64)e->state.clip_bottom - e->targetTop));
-          if (r > l && b > t) {
-            const UINT32 left = (UINT32)(l * width / e->targetWidth);
-            const UINT32 top = (UINT32)(t * height / e->targetHeight);
-            const UINT32 right =
-                (UINT32)((r * width + e->targetWidth - 1) / e->targetWidth);
-            const UINT32 bottom =
-                (UINT32)((b * height + e->targetHeight - 1) / e->targetHeight);
-            for (UINT32 row = top; row < bottom; row++)
-              for (UINT32 col = left; col < right; col++)
-                pixels[((size_t)row * width + col) * 4 + 3] = 0;
-            alpha = TRUE;
-          }
-        }
-        const HRESULT hr =
-            e->renderer->lpVtbl->Render(e->renderer, alpha ? argb : bgra, width,
-                                        height, width * 4, (DWORD)size, pixels);
-        if (alpha && FAILED(hr))
-          remove_renderer(e);
-        return hr;
+	/* Media Foundation ARGB32: BGRA byte order with meaningful alpha. */
+	const GUID argb = {
+		0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+	};
+	/* Keep geometry-dependent frames marked when the exclusion is outside this target too. */
+	const BOOL alpha = e->state.clip_enabled;
+	if (e->state.clip_enabled)
+	{
+		const INT64 l = MAX(0, MIN(e->targetWidth, (INT64)e->state.clip_left - e->targetLeft));
+		const INT64 t = MAX(0, MIN(e->targetHeight, (INT64)e->state.clip_top - e->targetTop));
+		const INT64 r = MAX(0, MIN(e->targetWidth, (INT64)e->state.clip_right - e->targetLeft));
+		const INT64 b = MAX(0, MIN(e->targetHeight, (INT64)e->state.clip_bottom - e->targetTop));
+		if (r > l && b > t)
+		{
+			const UINT32 left = (UINT32)(l * width / e->targetWidth);
+			const UINT32 top = (UINT32)(t * height / e->targetHeight);
+			const UINT32 right = (UINT32)((r * width + e->targetWidth - 1) / e->targetWidth);
+			const UINT32 bottom = (UINT32)((b * height + e->targetHeight - 1) / e->targetHeight);
+			for (UINT32 row = top; row < bottom; row++)
+				for (UINT32 col = left; col < right; col++)
+					pixels[((size_t)row * width + col) * 4 + 3] = 0;
+		}
+	}
+	const HRESULT hr = e->renderer->lpVtbl->Render(e->renderer, alpha ? argb : bgra, width, height,
+	                                               width * 4, (DWORD)size, pixels);
+	if (alpha && FAILED(hr))
+		remove_renderer(e);
+	return hr;
 }
 
 WINPR_COM_IUNKNOWN_THUNKS(TrVideoElement, &IID_IWTSBitmapRendererCallback)
@@ -180,9 +172,9 @@ static HRESULT WINPR_COM_CALL target_changed(IWTSBitmapRendererCallback* self, W
 	EnterCriticalSection(&e->lock);
 	e->targetWidth = (UINT32)width;
 	e->targetHeight = (UINT32)height;
-        e->targetLeft = rect.left;
-        e->targetTop = rect.top;
-        const HRESULT hr = present(e);
+	e->targetLeft = rect.left;
+	e->targetTop = rect.top;
+	const HRESULT hr = present(e);
 	LeaveCriticalSection(&e->lock);
 	return FAILED(hr) ? hr : S_OK;
 }
