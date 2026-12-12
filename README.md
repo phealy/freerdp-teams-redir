@@ -140,6 +140,11 @@ with `TEAMS_REDIR_CODEC_WORKERS=1`. Even an opted-in add-in loads and supports
 calls without the helper installed, using software codecs. The AVD launcher has
 no worker service, protocol, or executable dependency.
 
+The embedded video service is optional too. When building against older FreeRDP
+headers, or loading the add-in on a compatible older FreeRDP/WinPR runtime without
+the service, calls retain the separate `teams-redir-video` popup windows. A modern
+client without an active bitmap-rendering service also uses that fallback.
+
 ## Tones and call notifications
 
 Teams asks the client to play a ringing tone and a call-ended tone from a URL on Microsoft's CDN.

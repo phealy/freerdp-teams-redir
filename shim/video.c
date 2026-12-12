@@ -7,6 +7,13 @@
 #include <libswscale/swscale.h>
 #include <winpr/synch.h>
 
+/* New headers must not make these optional services a runtime dependency. */
+#pragma weak freerdp_get_plugin_service_provider
+#pragma weak winpr_com_base_init
+#pragma weak winpr_com_base_add_ref
+#pragma weak winpr_com_base_release
+#pragma weak winpr_com_base_query
+
 #define TR_MAX_VIDEO 64
 #define TR_MAX_FRAME 4096
 
@@ -167,7 +174,8 @@ static void remove_renderer(TrVideoElement* e)
 
 tr_video_sink* tr_video_sink_new(rdpContext* context)
 {
-	if (!context)
+	if (!context || !freerdp_get_plugin_service_provider || !winpr_com_base_init ||
+	    !winpr_com_base_add_ref || !winpr_com_base_release || !winpr_com_base_query)
 		return NULL;
 	IWTSPluginServiceProvider* provider = freerdp_get_plugin_service_provider(context);
 	if (!provider)

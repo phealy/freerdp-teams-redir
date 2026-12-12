@@ -58,6 +58,9 @@ helper = output.parent / "teams-redir-codec"
 retained = output.parent / "teams-redir-codec-real"
 helper.rename(retained)
 try:
+    environment.pop("LIBVA_DRIVER_NAME", None)
+    subprocess.run([str(output), str(fixtures), "software"],
+                   env=environment, check=True)
     subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
                     str(repository / "tests/codec_worker_faults.c"),
                     "-o", str(helper)], check=True)

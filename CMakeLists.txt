@@ -6,6 +6,18 @@ pkg_check_modules(FREERDP REQUIRED IMPORTED_TARGET freerdp3 winpr3)
 include(CheckIncludeFile)
 set(CMAKE_REQUIRED_INCLUDES ${FREERDP_INCLUDE_DIRS})
 check_include_file(freerdp/wts_services.h HAVE_FREERDP_WTS_SERVICES)
+if(HAVE_FREERDP_WTS_SERVICES)
+  include(CheckCSourceCompiles)
+  check_c_source_compiles("#include <freerdp/wts_services.h>
+    int main(void) {
+      IWTSBitmapRenderService* service = 0;
+      (void)service->lpVtbl->GetMappedRenderer;
+      return 0;
+    }" HAVE_FREERDP_BITMAP_RENDER_SERVICE)
+  if(NOT HAVE_FREERDP_BITMAP_RENDER_SERVICE)
+    set(HAVE_FREERDP_WTS_SERVICES OFF)
+  endif()
+endif()
 pkg_check_modules(SWSCALE QUIET IMPORTED_TARGET libswscale libavutil)
 if(NOT SWSCALE_FOUND)
   set(HAVE_FREERDP_WTS_SERVICES OFF)
@@ -25,9 +37,9 @@ if(TEAMS_REDIR_CODEC_WORKERS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   else()
     message(WARNING "FFmpeg not found: isolated hardware video unavailable; using software")
   endif()
-  set(CODEC_WORKER_CONFIG ${CMAKE_BINARY_DIR}/codec-workers.config)
-  file(GENERATE OUTPUT ${CODEC_WORKER_CONFIG} CONTENT "${CODEC_WORKERS_ENABLED}\n")
 endif()
+set(CODEC_WORKER_CONFIG ${CMAKE_BINARY_DIR}/codec-workers.config)
+file(GENERATE OUTPUT ${CODEC_WORKER_CONFIG} CONTENT "${CODEC_WORKERS_ENABLED}\n")
 # libwebrtc's screen capture talks to xdg-desktop-portal with GDBus.
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 find_program(CARGO cargo REQUIRED)
@@ -116,3 +128,11 @@ target_link_libraries(shim_test PRIVATE PkgConfig::FREERDP ${CMAKE_DL_LIBS})
 add_dependencies(shim_test teams-redir-client)
 add_test(NAME shim COMMAND ${CMAKE_COMMAND} -E env TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/test-state
          TEAMS_REDIR_TRANSCRIPTS=off $<TARGET_FILE:shim_test> $<TARGET_FILE:teams-redir-client>)
+
+# This test binary itself uses only the pre-service ABI, so it also runs on older FreeRDP.
+add_executable(shim_legacy_test tests/shim_test.c)
+target_link_libraries(shim_legacy_test PRIVATE PkgConfig::FREERDP ${CMAKE_DL_LIBS})
+add_dependencies(shim_legacy_test teams-redir-client)
+add_test(NAME shim_legacy COMMAND ${CMAKE_COMMAND} -E env
+         TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/legacy-test-state TEAMS_REDIR_TRANSCRIPTS=off
+         $<TARGET_FILE:shim_legacy_test> $<TARGET_FILE:teams-redir-client>)
