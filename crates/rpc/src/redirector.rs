@@ -42,12 +42,6 @@ pub fn handle(
 ) -> Option<Outcome> {
     match req.name.as_str() {
         "setVersionInfo" => Some(set_version_info(config, session, devices, req)),
-        // Per-element placement and occlusion come from MS-RDPEGT mappings. This is
-        // redirector-wide metadata, not the destination rectangle of a video tile.
-        "notifyClipRectChanged" if config.embedded_video => Some(Outcome {
-            replies: envelope::ok_empty(req).into_iter().collect(),
-            note: Some("redirector clip notification; using per-element geometry mappings".into()),
-        }),
         // `rtcSession` is not in the Windows add-in; the unknown-method reply it gets from the core
         // is what the shipped client sends (`msrdc-reply-structures.md` §3a). Its arguments are
         // logged by the core.

@@ -427,6 +427,11 @@ impl State {
                 }
                 self.notify.handle(self.devices.as_ref(), &req)
             }
+            redirector::OBJECT_TYPE
+                if self.config.embedded_video && req.name == "notifyClipRectChanged" =>
+            {
+                Some(self.pcs.clip_rect_changed(conn, &req))
+            }
             redirector::OBJECT_TYPE => {
                 redirector::handle(&self.config, &self.session, self.devices.as_ref(), &req)
             }

@@ -132,6 +132,7 @@ pub struct PeerConnections {
     pub(crate) local_streams: HashMap<u64, LocalStream>,
     pub(crate) local_tracks: HashMap<u64, LocalTrack>,
     pub(crate) elements: HashMap<u64, Element>,
+    pub(crate) clip_rects: HashMap<ConnId, [i32; 4]>,
     /// Remote tracks and the streams they belong to, by the ids this side allocated.
     pub(crate) remote_tracks: HashMap<u64, Arc<dyn Track>>,
     pub(crate) remote_streams: HashMap<u64, Vec<u64>>,
@@ -165,6 +166,7 @@ impl PeerConnections {
             local_streams: HashMap::new(),
             local_tracks: HashMap::new(),
             elements: HashMap::new(),
+            clip_rects: HashMap::new(),
             remote_tracks: HashMap::new(),
             remote_streams: HashMap::new(),
             screen_tracks: Default::default(),
@@ -204,6 +206,7 @@ impl PeerConnections {
 
     /// The connection is gone: so are its calls.
     pub fn conn_closed(&mut self, conn: ConnId) {
+        self.clip_rects.remove(&conn);
         let ids: Vec<u64> = self
             .pcs
             .iter()

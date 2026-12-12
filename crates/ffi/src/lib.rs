@@ -59,6 +59,11 @@ pub struct tr_video_state {
     pub visible: u32,
     pub mirror: u32,
     pub fit: u32,
+    pub clip_enabled: u32,
+    pub clip_left: i32,
+    pub clip_top: i32,
+    pub clip_right: i32,
+    pub clip_bottom: i32,
 }
 
 type VideoState = Arc<Mutex<Option<tr_video_state>>>;
@@ -89,6 +94,11 @@ impl CVideoSurface {
                     visible: 1,
                     mirror: 0,
                     fit: 1,
+                    clip_enabled: 0,
+                    clip_left: 0,
+                    clip_top: 0,
+                    clip_right: 0,
+                    clip_bottom: 0,
                 })))
             })
             .clone();
@@ -105,6 +115,20 @@ impl CVideoSurface {
 }
 
 impl rpc::video::VideoSurface for CVideoSurface {
+    fn occlusion(&self, window: u32, rect: Option<[i32; 4]>) {
+        self.update(window, |state| {
+            state.clip_enabled = u32::from(rect.is_some());
+            if let Some([left, top, right, bottom]) = rect {
+                (
+                    state.clip_left,
+                    state.clip_top,
+                    state.clip_right,
+                    state.clip_bottom,
+                ) = (left, top, right, bottom);
+            }
+        });
+    }
+
     fn geometry(&self, window: u32, rect: Option<[i32; 4]>, mapping: Option<u64>) {
         self.update(window, |state| {
             if let Some([left, top, right, bottom]) = rect {
@@ -591,6 +615,7 @@ mod tests {
         };
         video.geometry(7, Some([-100, 0, 100, 100]), None);
         video.geometry(7, None, Some(u64::MAX));
+        video.occlusion(7, Some([-100, 0, 100, 20]));
         video.control(videoipc::Message::Visible {
             window: 7,
             visible: false,
@@ -605,7 +630,29 @@ mod tests {
             assert_eq!(last.left, -100);
             assert_eq!(last.mapping_id, u64::MAX);
             assert_eq!((last.use_mapping, last.visible, last.mirror), (1, 0, 1));
+            assert_eq!(last.clip_enabled, 1);
+            assert_eq!(
+                (
+                    last.clip_left,
+                    last.clip_top,
+                    last.clip_right,
+                    last.clip_bottom
+                ),
+                (-100, 0, 100, 20)
+            );
         }
+        video.occlusion(7, None);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .states
+                .last()
+                .unwrap()
+                .unwrap()
+                .clip_enabled,
+            0
+        );
         let frame = media::VideoFrame {
             width: 2,
             height: 2,

@@ -62,6 +62,34 @@ fn ok(req: &RpcRequest, note: impl Into<String>) -> Outcome {
 }
 
 impl PeerConnections {
+    pub(crate) fn clip_rect_changed(
+        &mut self,
+        conn: crate::host::ConnId,
+        req: &RpcRequest,
+    ) -> Outcome {
+        let rect = match req.args_array().first().and_then(Value::as_bool) {
+            Some(false) => None,
+            Some(true) => {
+                let Some(rect) = req.args_array().get(1).and_then(parse_video_rect) else {
+                    return failure(req, hresult::E_INVALIDARG, "invalid clip rectangle");
+                };
+                Some(rect)
+            }
+            None => return failure(req, hresult::E_INVALIDARG, "invalid clip visibility"),
+        };
+        if let Some(rect) = rect {
+            self.clip_rects.insert(conn, rect);
+        } else {
+            self.clip_rects.remove(&conn);
+        }
+        for (&id, element) in &self.elements {
+            if element.conn == conn && element.kind == Kind::Video {
+                self.surface.occlusion(id as u32, rect);
+            }
+        }
+        ok(req, "application clip exclusion updated")
+    }
+
     /// `None` for methods not handled here.
     pub fn handle_object(
         &mut self,
@@ -373,6 +401,9 @@ impl PeerConnections {
         if kind == Kind::Video {
             let rect = req.args_array().get(2).and_then(parse_video_rect);
             self.surface.geometry(id as u32, rect, None);
+            if let Some(rect) = self.clip_rects.get(&conn) {
+                self.surface.occlusion(id as u32, Some(*rect));
+            }
         }
         ok(req, format!("MediaElement {id} {}", req.args))
     }
@@ -981,6 +1012,73 @@ mod tests {
                 .is_none()
         );
         assert!(parse_video_rect(&json!({"left":0,"top":0,"right":5})).is_none());
+    }
+
+    #[test]
+    fn header_clipping_is_connection_scoped_and_inherited_by_new_video() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<(u32, Option<[i32; 4]>)>>);
+        impl crate::video::VideoSurface for Sink {
+            fn occlusion(&self, window: u32, rect: Option<[i32; 4]>) {
+                self.0.lock().unwrap().push((window, rect));
+            }
+            fn frame(&self, _: u32, _: &media::VideoFrame) {}
+            fn control(&self, _: videoipc::Message) {}
+        }
+        let sink = Arc::new(Sink::default());
+        let mut r = rig();
+        r.0.surface = sink.clone();
+        let request = |args: &str| {
+            proto::envelope::parse_request(&format!(
+                r#"{{"rpcObjectType":"RDWebRTCRedirector","rpcName":"notifyClipRectChanged","rpcArgs":{args}}}"#
+            )).unwrap()
+        };
+        let header = [0, 32, 1507, 92];
+        r.0.clip_rect_changed(
+            1,
+            &request(r#"[true,{"left":0,"top":32,"right":1507,"bottom":92}]"#),
+        );
+        call(
+            &mut r,
+            "MediaElement",
+            7,
+            "createMediaElement",
+            r#"["video",""]"#,
+        );
+        assert_eq!(*sink.0.lock().unwrap(), vec![(7, Some(header))]);
+        r.0.elements.get_mut(&7).unwrap().conn = 2;
+        call(
+            &mut r,
+            "MediaElement",
+            8,
+            "createMediaElement",
+            r#"["video",""]"#,
+        );
+        r.0.clip_rect_changed(1, &request("[false]"));
+        assert_eq!(sink.0.lock().unwrap().last(), Some(&(8, None)));
+        let count = sink.0.lock().unwrap().len();
+        for invalid in [
+            r#"[true,{"left":10,"top":32,"right":0,"bottom":92}]"#,
+            r#"[true,{"left":0,"top":32,"right":4294967296,"bottom":92}]"#,
+            r#"["true",{}]"#,
+        ] {
+            r.0.clip_rect_changed(1, &request(invalid));
+        }
+        assert_eq!(sink.0.lock().unwrap().len(), count);
+        r.0.clip_rect_changed(
+            1,
+            &request(r#"[true,{"left":0,"top":32,"right":1507,"bottom":92}]"#),
+        );
+        r.0.conn_closed(1);
+        call(
+            &mut r,
+            "MediaElement",
+            9,
+            "createMediaElement",
+            r#"["video",""]"#,
+        );
+        assert_eq!(sink.0.lock().unwrap().last(), Some(&(8, Some(header))));
     }
 
     #[test]

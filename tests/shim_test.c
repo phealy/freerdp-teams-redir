@@ -104,6 +104,7 @@ static int active_renderers, delivered_frames;
 static UINT64 last_mapping;
 static DWORD rendered_width, rendered_height;
 static BYTE rendered[256];
+static BOOL rendered_alpha;
 
 WINPR_COM_IUNKNOWN_THUNKS(MockRenderer, &IID_IWTSBitmapRenderer)
 WINPR_COM_IUNKNOWN_THUNKS(MockRenderService, &IID_IWTSBitmapRenderService)
@@ -113,12 +114,18 @@ static HRESULT WINPR_COM_CALL mock_render(IWTSBitmapRenderer* self, GUID format,
 {
 	(void)self;
 	const GUID bgra = { 0 };
-	CHECK(winpr_com_guid_equal(&format, &bgra));
-	CHECK(stride == (LONG)(width * 4));
+        const GUID argb = {0x00000015,
+                           0x0000,
+                           0x0010,
+                           {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+        CHECK(winpr_com_guid_equal(&format, &bgra) ||
+              winpr_com_guid_equal(&format, &argb));
+        CHECK(stride == (LONG)(width * 4));
 	CHECK(size == width * height * 4 && size <= sizeof(rendered));
 	EnterCriticalSection(&render_lock);
 	memcpy(rendered, pixels, size);
-	rendered_width = width;
+        rendered_alpha = winpr_com_guid_equal(&format, &argb);
+        rendered_width = width;
 	rendered_height = height;
 	delivered_frames++;
 	LeaveCriticalSection(&render_lock);
@@ -219,7 +226,29 @@ static void test_video_sink(void)
 	CHECK(SUCCEEDED(cb->lpVtbl->OnTargetSizeChanged(cb, larger)));
 	CHECK(rendered_width == 4 && rendered_height == 3);
 	CHECK(rendered[0] == 0 && rendered[24] > 245 && rendered[28] == 0);
-	state.visible = 0;
+        state.clip_enabled = 1;
+        state.clip_left = -10;
+        state.clip_top = 0;
+        state.clip_right = 10;
+        state.clip_bottom = 1;
+        tr_video_sink_control(sink, 55, &state);
+        CHECK(rendered_alpha && rendered[3] == 0 && rendered[19] == 255);
+        state.mirror = 1;
+        tr_video_sink_control(sink, 55, &state);
+        CHECK(rendered_alpha && rendered[3] == 0 && rendered[19] == 255);
+        const WTS_RECT shifted = {20, 30, 24, 33};
+        CHECK(SUCCEEDED(cb->lpVtbl->OnTargetSizeChanged(cb, shifted)));
+        CHECK(!rendered_alpha && rendered[3] == 255);
+        state.clip_left = 20;
+        state.clip_top = 30;
+        state.clip_right = 24;
+        state.clip_bottom = 33;
+        tr_video_sink_control(sink, 55, &state);
+        CHECK(rendered_alpha && rendered[3] == 0 && rendered[47] == 0);
+        state.clip_enabled = 0;
+        tr_video_sink_control(sink, 55, &state);
+        CHECK(!rendered_alpha && rendered[3] == 255 && rendered[47] == 255);
+        state.visible = 0;
 	tr_video_sink_control(sink, 55, &state);
 	CHECK(active_renderers == 0);
 	const int hidden_frames = delivered_frames;
