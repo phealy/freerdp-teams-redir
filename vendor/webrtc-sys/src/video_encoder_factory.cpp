@@ -457,9 +457,9 @@ VideoEncoderFactory::InternalFactory::GetImplementations() const {
 #if defined(USE_CODEC_WORKER)
     if (IsolatedEncodingEnabled() &&
         EqualsIgnoreAsciiCase(format.name, webrtc::kH264CodecName)) {
-      for (const auto backend : {VideoEncoderBackend::Hardware,
-                                 VideoEncoderBackend::Nvenc,
-                                 VideoEncoderBackend::Vaapi})
+      for (const auto backend :
+           {VideoEncoderBackend::Hardware, VideoEncoderBackend::Nvenc,
+            VideoEncoderBackend::Vaapi})
         formats.push_back(WithBackend(format, backend));
     }
 #endif

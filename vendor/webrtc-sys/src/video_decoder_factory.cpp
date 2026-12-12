@@ -17,6 +17,7 @@
 #include "livekit/video_decoder_factory.h"
 
 #include <modules/video_coding/codecs/av1/av1_svc_config.h>
+
 #include "api/environment/environment.h"
 #include "api/video_codecs/av1_profile.h"
 #include "api/video_codecs/h264_profile_level_id.h"
@@ -193,7 +194,6 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     return webrtc::H264Decoder::Create();
 #endif
   }
-
 
 #if defined(RTC_DAV1D_IN_INTERNAL_DECODER_FACTORY)
   if (absl::EqualsIgnoreCase(format.name, webrtc::kAv1CodecName)) {

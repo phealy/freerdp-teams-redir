@@ -26,11 +26,11 @@
 
 using Bytes = std::vector<uint8_t>;
 
-static size_t Count(const char *path) {
-  DIR *directory = opendir(path);
+static size_t Count(const char* path) {
+  DIR* directory = opendir(path);
   assert(directory);
   size_t result = 0;
-  while (const auto *entry = readdir(directory))
+  while (const auto* entry = readdir(directory))
     if (entry->d_name[0] != '.')
       ++result;
   closedir(directory);
@@ -38,12 +38,12 @@ static size_t Count(const char *path) {
 }
 
 class Frames final : public webrtc::DecodedImageCallback {
-public:
-  int32_t Decoded(webrtc::VideoFrame &frame) override {
+ public:
+  int32_t Decoded(webrtc::VideoFrame& frame) override {
     const auto pixels = frame.video_frame_buffer()->ToI420();
     Bytes packed;
     for (int plane = 0; plane < 3; ++plane) {
-      const auto *data = plane == 0   ? pixels->DataY()
+      const auto* data = plane == 0   ? pixels->DataY()
                          : plane == 1 ? pixels->DataU()
                                       : pixels->DataV();
       const int stride = plane == 0   ? pixels->StrideY()
@@ -67,7 +67,7 @@ public:
   std::vector<webrtc::VideoFrame> frames;
 };
 
-static std::vector<Bytes> Inputs(const char *path) {
+static std::vector<Bytes> Inputs(const char* path) {
   std::ifstream file(path, std::ios::binary);
   assert(file);
   const Bytes data{std::istreambuf_iterator<char>(file), {}};
@@ -95,7 +95,7 @@ static std::vector<Bytes> Inputs(const char *path) {
   return frames;
 }
 
-static webrtc::EncodedImage Image(const Bytes &data, size_t index) {
+static webrtc::EncodedImage Image(const Bytes& data, size_t index) {
   webrtc::EncodedImage image;
   image.SetEncodedData(
       webrtc::EncodedImageBuffer::Create(data.data(), data.size()));
@@ -126,10 +126,10 @@ static void SignalWorker(int signal) {
 }
 
 class Encoded final : public webrtc::EncodedImageCallback {
-public:
+ public:
   void OnFrameDropped(uint32_t, int, bool) override { ++dropped; }
-  Result OnEncodedImage(const webrtc::EncodedImage &image,
-                        const webrtc::CodecSpecificInfo *info) override {
+  Result OnEncodedImage(const webrtc::EncodedImage& image,
+                        const webrtc::CodecSpecificInfo* info) override {
     assert(info && info->codecType == webrtc::kVideoCodecH264);
     assert(info->codecSpecific.H264.packetization_mode ==
            webrtc::H264PacketizationMode::NonInterleaved);
@@ -155,7 +155,7 @@ static webrtc::VideoCodec Codec(int width, int height) {
   return codec;
 }
 
-static void Encoding(const Frames &source, bool hardware) {
+static void Encoding(const Frames& source, bool hardware) {
   using Factory = webrtc::VideoEncoderFactoryTemplate<
       webrtc::OpenH264EncoderTemplateAdapter>;
   const webrtc::SdpVideoFormat format(
@@ -177,7 +177,7 @@ static void Encoding(const Frames &source, bool hardware) {
       assert(decoder->Configure(decode_settings));
       decoder->RegisterDecodeCompleteCallback(&decoded);
       for (size_t i = 0; i < source.frames.size(); ++i) {
-        const auto &frame = source.frames[i];
+        const auto& frame = source.frames[i];
         if (i % 4 == 0) {
           auto codec = Codec(frame.width(), frame.height());
           assert(encoder->InitEncode(&codec, settings) == 0);
@@ -194,7 +194,7 @@ static void Encoding(const Frames &source, bool hardware) {
         assert(encoder->Encode(frame, nullptr) == 0);
         assert(encoder->GetEncoderInfo().is_hardware_accelerated == hardware);
         assert(encoded.images.size() == before + 1);
-        const auto &image = encoded.images.back();
+        const auto& image = encoded.images.back();
         assert(image.RtpTimestamp() == frame.rtp_timestamp());
         assert(image._encodedWidth == static_cast<uint32_t>(frame.width()));
         assert(image._encodedHeight == static_cast<uint32_t>(frame.height()));
@@ -238,14 +238,15 @@ static void Encoding(const Frames &source, bool hardware) {
   unsetenv("TEAMS_REDIR_HW_ENCODE");
 }
 
-static void Protocol(const std::vector<Bytes> &inputs, const Frames &reference,
-                     const webrtc::VideoDecoder::Settings &settings) {
+static void Protocol(const std::vector<Bytes>& inputs,
+                     const Frames& reference,
+                     const webrtc::VideoDecoder::Settings& settings) {
   const int descriptor = fcntl(STDIN_FILENO, F_DUPFD, 20);
   assert(descriptor == 20);
   setenv("FREERDP_AAD_TOKEN_FD", "20", 1);
   setenv("TEAMS_REDIR_CANARY_AUTH_TOKEN", "synthetic-test-value", 1);
   setenv("TEAMS_REDIR_HW_DECODE", "1", 1);
-  for (const auto *mode :
+  for (const auto* mode :
        {"partial-init", "bad-count", "bad-magic", "bad-size", "bad-offset",
         "unknown-timestamp", "truncated", "no-leaks"}) {
     setenv("LIBVA_DRIVER_NAME", mode, 1);
@@ -270,13 +271,14 @@ static void Protocol(const std::vector<Bytes> &inputs, const Frames &reference,
   close(descriptor);
   unsetenv("FREERDP_AAD_TOKEN_FD");
   unsetenv("TEAMS_REDIR_CANARY_AUTH_TOKEN");
-  std::puts("Malformed/fragmented IPC, partial initialization, private "
-            "environment/FDs PASS");
+  std::puts(
+      "Malformed/fragmented IPC, partial initialization, private "
+      "environment/FDs PASS");
 }
 
-static void IndependentStreams(const std::vector<Bytes> &inputs,
-                               const Frames &reference,
-                               const webrtc::VideoDecoder::Settings &settings) {
+static void IndependentStreams(const std::vector<Bytes>& inputs,
+                               const Frames& reference,
+                               const webrtc::VideoDecoder::Settings& settings) {
   setenv("TEAMS_REDIR_HW_DECODE", "1", 1);
   auto first =
       livekit_ffi::CreateIsolatedH264Decoder(webrtc::H264Decoder::Create());
@@ -302,7 +304,7 @@ static void IndependentStreams(const std::vector<Bytes> &inputs,
   assert(a.images.back() == reference.images[0]);
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   assert(argc == 3);
   const bool require_hardware = std::string(argv[2]) == "hardware";
   const auto inputs = Inputs(argv[1]);
@@ -397,7 +399,7 @@ int main(int argc, char **argv) {
   assert(Children().empty());
   std::ifstream mappings("/proc/self/maps");
   const std::string libraries{std::istreambuf_iterator<char>(mappings), {}};
-  for (const auto *driver : {"iHD_drv_video", "radeonsi_drv_video",
+  for (const auto* driver : {"iHD_drv_video", "radeonsi_drv_video",
                              "libcuda.so", "libnvidia-encode", "libamfrt"})
     assert(libraries.find(driver) == std::string::npos);
   std::puts(require_hardware ? "VA-API: real GPU pixels/timestamps, resolution "

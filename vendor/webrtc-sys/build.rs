@@ -210,7 +210,11 @@ fn main() {
                 let arm = target_arch == "aarch64" || target_arch.contains("arm");
 
                 if x86 {
-                    if let Some(libva_include) = pkg_config::get_variable("libva", "includedir").ok() {
+                    if let Some(libva_include) =
+                        pkg_config::get_variable("libva", "includedir").ok()
+                    {
+                        // Do not use pkg_config::probe_library because libva is dlopened
+                        // and pkg_config::probe_library would link it.
                         builder
                             .include(libva_include)
                             .file("src/vaapi/vaapi_display_drm.cpp")
@@ -248,18 +252,30 @@ fn main() {
                             .file("src/jetson/av1_encoder_impl.cpp")
                             .file("src/jetson/jetson_encoder_factory.cpp")
                             .flag("-DUSE_JETSON_VIDEO_CODEC=1");
-                        for src in [
-                            "NvElement.cpp", "NvV4l2Element.cpp", "NvV4l2ElementPlane.cpp",
-                            "NvVideoEncoder.cpp", "NvBuffer.cpp", "NvLogging.cpp",
+                        let mmapi_sources = [
+                            "NvElement.cpp",
+                            "NvV4l2Element.cpp",
+                            "NvV4l2ElementPlane.cpp",
+                            "NvVideoEncoder.cpp",
+                            "NvBuffer.cpp",
+                            "NvLogging.cpp",
                             "NvElementProfiler.cpp",
-                        ] {
+                        ];
+                        for src in &mmapi_sources {
                             let src_path = jetson_classes_dir.join(src);
                             if src_path.exists() {
                                 builder.file(&src_path);
                             } else {
-                                println!("cargo:warning=Jetson MMAPI source not found: {}", src_path.display());
+                                println!(
+                                    "cargo:warning=Jetson MMAPI source not found: {}",
+                                    src_path.display()
+                                );
                             }
                         }
+                        // libv4l2/libnvv4l2 and libnvbufsurface are dlopened at
+                        // runtime (see src/jetson/jetson_runtime_loader.cpp), so
+                        // the same aarch64 binary loads on non-Jetson systems
+                        // where those libraries are absent.
                         add_lazy_load_so(
                             &mut builder,
                             "jetson",
@@ -274,6 +290,7 @@ fn main() {
                         Err(_) => "/usr/local/cuda".to_owned(),
                     });
                     let cuda_include_dir = cuda_home.join("include");
+                    // libcuda and libnvcuvid are dlopened, so do not link them.
                     if cuda_include_dir.join("cuda.h").exists() {
                         builder
                             .include(cuda_include_dir)
