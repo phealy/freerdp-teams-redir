@@ -107,6 +107,12 @@ a command with the module overlaid in a private user namespace and changes nothi
 
 `TEAMS_REDIR_DISABLE=1` in the environment of the FreeRDP process turns the add-in off.
 
+### Video codec defaults
+
+Incoming H.264 uses Constrained Baseline with non-interleaved RTP packetization
+(mode 1). Other receive codecs and the sender's advertised capabilities are
+unchanged. This does not impose a resolution limit.
+
 ## Tones and call notifications
 
 Teams asks the client to play a ringing tone and a call-ended tone from a URL on Microsoft's CDN.
